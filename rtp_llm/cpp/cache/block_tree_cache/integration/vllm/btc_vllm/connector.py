@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 from btc_vllm.kvcm import configured_kvcm
@@ -30,6 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorWorkerMetadata,
     SupportsHMA,
 )
+from vllm.logger import init_logger
 from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
@@ -80,6 +82,15 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("BtcTpuConnector requires prefix caching")
         if kv_cache_config.hisparse_host_num_blocks is not None:
             raise ValueError("BTC TPU requires exclusive Host page ownership")
+        import block_tree_cache
+
+        if hasattr(block_tree_cache, "set_native_logger"):
+            library_path = None
+            if role is KVConnectorRole.WORKER and find_spec("_btc_tpu_transfer") is not None:
+                from _btc_tpu_transfer import worker_library
+
+                library_path = worker_library()
+            block_tree_cache.set_native_logger(init_logger("vllm.btc"), library_path)
         self._rank_ops: dict[int, Operation] = {}
         self.receipt_publisher = None
         early = self._kv_transfer_config.get_from_extra_config("btc_early_device_evict_receipts", False)

@@ -250,6 +250,10 @@ typedef struct {
 
 /* Poll results own their views. Inputs are borrowed for the duration of a call.
  * Status text for the last error is thread-local. */
+enum { BTC_LOG_TRACE_LEVEL, BTC_LOG_DEBUG_LEVEL, BTC_LOG_INFO_LEVEL, BTC_LOG_WARNING_LEVEL, BTC_LOG_ERROR_LEVEL, BTC_LOG_OFF };
+typedef void (*btc_log_writer)(uint32_t level, const char* file, int line, const char* function, const char* message);
+BTC_API void btc_set_log_writer(uint32_t minimum_level, btc_log_writer writer);
+
 BTC_API uint32_t btc_abi_version(void);
 BTC_API const char* btc_last_error(void);
 /* Optional bounded diagnostics. A cycle scans [cursor, end) in batches.

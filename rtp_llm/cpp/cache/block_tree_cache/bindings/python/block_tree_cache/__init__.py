@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes as _c
 import ctypes.util as _util
+import logging
 import os
 from dataclasses import dataclass
 from enum import IntEnum
+from functools import lru_cache
 from pathlib import Path
 
 ABI_VERSION = 2
@@ -419,6 +422,35 @@ def _load_library(path, *, with_host_region=False, with_storage=False):
         method.restype = result
         method.argtypes = arguments
     return lib
+
+
+@lru_cache(maxsize=None)
+def set_native_logger(logger, library_path=None):
+    lib = _load_library(library_path)
+    register = getattr(lib, "btc_set_log_writer", None)
+    if register is None:
+        return
+
+    text = _c.c_char_p
+    writer_type = _c.CFUNCTYPE(None, _U32, text, _c.c_int, text, text)
+    levels = (logging.DEBUG, logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR)
+
+    @writer_type
+    def write(level, file, line, function, message):
+        severity = levels[level]
+        if logger.isEnabledFor(severity):
+            record = logger.makeRecord(logger.name, severity, os.fsdecode(file), line,
+                                       message.decode(errors="replace"), (), None, os.fsdecode(function))
+            logger.handle(record)
+
+    register.argtypes = [_U32, writer_type]
+    register.restype = None
+    minimum = next((i for i, level in enumerate(levels) if logger.isEnabledFor(level)), len(levels))
+    register(minimum, write)
+
+    @atexit.register
+    def disconnect():
+        register(len(levels), type(write)())
 
 
 def _array(type_, values):

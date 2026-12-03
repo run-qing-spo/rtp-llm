@@ -2,6 +2,7 @@
 #include "BlockTreeCacheCOverlap.h"
 #include "block_pool/DiskBlockIO.h"
 #include "block_pool/HostBlockPool.h"
+#include "diagnostic/CacheDiagnostics.h"
 #include "group_set/FullGroupSet.h"
 #include "group_set/LinearGroupSet.h"
 #include "group_set/PrefixCoverage.h"
@@ -12,9 +13,13 @@
 #include "transfer/MultiRankBlockTransferEngine.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <limits>
+#include <mutex>
 #include <random>
 #include <set>
+#include <shared_mutex>
 #include <unordered_set>
 
 using namespace rtp_llm;
@@ -503,6 +508,28 @@ struct btc_batch {
     std::vector<std::vector<btc_work_page>> pages;
     std::vector<btc_work>                   work;
 };
+
+void btc_set_log_writer(uint32_t minimum_level, btc_log_writer writer) {
+    static std::shared_mutex writer_mutex;
+    static btc_log_writer current_writer = nullptr;
+    static std::atomic<uint32_t> minimum{BTC_LOG_WARNING_LEVEL};
+    static const CacheDiagnosticSink sink{
+        [](CacheLogLevel level) { return static_cast<uint32_t>(level) >= minimum.load(std::memory_order_relaxed); },
+        [](CacheLogLevel level, const char* file, int line, const char* function, const char* message) {
+            std::shared_lock lock(writer_mutex);
+            if (current_writer) {
+                current_writer(static_cast<uint32_t>(level), file, line, function, message);
+            } else if (level >= CacheLogLevel::Warning) {
+                std::fprintf(stderr, "%s:%d %s: %s\n", file, line, function, message);
+            }
+        },
+        [](const char*, int, const char*) {},
+    };
+    std::unique_lock lock(writer_mutex);
+    current_writer = writer;
+    minimum.store(writer ? minimum_level : static_cast<uint32_t>(BTC_LOG_WARNING_LEVEL), std::memory_order_relaxed);
+    setCacheDiagnosticSink(sink);
+}
 
 uint32_t btc_abi_version(void) {
     return BTC_ABI_VERSION;

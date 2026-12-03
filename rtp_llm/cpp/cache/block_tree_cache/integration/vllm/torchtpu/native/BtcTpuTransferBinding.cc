@@ -74,6 +74,13 @@ public:
     worker_.reset(worker);
   }
 
+  ~RankTransfer() {
+    if (worker_ && PyGILState_Check()) {
+      py::gil_scoped_release release;
+      worker_.reset();
+    }
+  }
+
   std::vector<std::size_t> bufferSizes() {
     std::lock_guard lock(mutex_);
     requireOpen();
