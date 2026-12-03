@@ -424,9 +424,9 @@ void StorageBackend::quarantineTask(
         counts.block_count += pinned_block_count;
         breakdown = quarantined_breakdown_;
     }
-    RTP_LLM_LOG_WARNING("quarantine storage request after transfer completion became unknown: tasks=%zu blocks=%zu",
-                        task_count,
-                        block_count);
+    RTP_LLM_LOG_DEBUG("quarantine storage request after transfer completion became unknown: tasks=%zu blocks=%zu",
+                      task_count,
+                      block_count);
     // Count each operation even if its state snapshot is superseded, and before
     // onQuarantineChanged may abort due to the configured capacity limit.
     onQuarantined(is_write, reason, pinned_block_count);

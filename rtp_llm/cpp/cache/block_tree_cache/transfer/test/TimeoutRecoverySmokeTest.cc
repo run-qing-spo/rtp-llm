@@ -21,7 +21,6 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/MultiRankBlockTransferEngine.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/test/PerRankBlockTransferEngineTestUtils.h"
 #include "rtp_llm/cpp/model_rpc/BroadcastManager.h"
-#include "rtp_llm/cpp/utils/Logger.h"
 
 namespace rtp_llm {
 namespace {
@@ -160,7 +159,6 @@ public:
     struct Observation {
         const char* stage;
         uint64_t trace;
-        int64_t request;
         int64_t mono_us;
         int64_t deadline_wall_us;
         bool cancelled;
@@ -233,19 +231,11 @@ private:
                  const char* reason = "") noexcept {
         try {
             const auto& wire = request.mem_request();
-            const Observation event{stage, wire.transfer_trace_id(), wire.transfer_request_id(), monoUs(Clock::now()),
+            const Observation event{stage, wire.transfer_trace_id(), monoUs(Clock::now()),
                 std::chrono::duration_cast<std::chrono::microseconds>(context.deadline().time_since_epoch()).count(),
                 context.IsCancelled(), reason};
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                observations_.push_back(event);
-            }
-            RTP_LLM_LOG_INFO("transfer_lifecycle event=native_%s trace=%llu request=%lld rank=%zu registry=%s "
-                             "mono_us=%lld deadline_wall_us=%lld cancelled=%d reason=%s",
-                             stage, static_cast<unsigned long long>(event.trace), static_cast<long long>(event.request),
-                             worker_.rank, worker_.dispatcher->taskRegistry().epoch().c_str(),
-                             static_cast<long long>(event.mono_us), static_cast<long long>(event.deadline_wall_us),
-                             event.cancelled, reason);
+            std::lock_guard<std::mutex> lock(mutex_);
+            observations_.push_back(event);
         } catch (...) {
             // Missing diagnostic events must be visible, never treated as proof
             // that this RPC did not enter the worker.

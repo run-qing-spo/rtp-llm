@@ -38,13 +38,7 @@ public:
     using Clock = std::chrono::steady_clock;
     using Now = std::function<Clock::time_point()>;
 
-    explicit TransferTaskRegistry(Now now = [] { return Clock::now(); }): epoch_(makeEpoch()), now_(std::move(now)) {
-        logEvent("create", "", State::UNKNOWN, "created");
-    }
-
-    ~TransferTaskRegistry() {
-        logEvent("destroy", "", State::UNKNOWN, "destroyed");
-    }
+    explicit TransferTaskRegistry(Now now = [] { return Clock::now(); }): epoch_(makeEpoch()), now_(std::move(now)) {}
 
     const std::string& epoch() const noexcept {
         return epoch_;
@@ -60,7 +54,6 @@ public:
     // False reports an empty or already registered trace to the caller.
     bool begin(const std::string& trace_id, std::shared_ptr<std::atomic<bool>> read_recovery_cancelled = {}) {
         if (trace_id.empty()) {
-            logEvent("begin", trace_id, State::UNKNOWN, "invalid");
             return false;
         }
         std::lock_guard<std::mutex> lock(mutex_);
@@ -72,11 +65,8 @@ public:
             missing_queue_.erase(missing->second.position);
             missing_.erase(missing);
             records_.erase(inserted.first);
-            logged_query_states_.erase(trace_id);
-            logEvent("begin", trace_id, State::REJECTED, "late_execution_rejected_and_removed");
             return false;
         }
-        logEvent("begin", trace_id, inserted.first->second.state, inserted.second ? "inserted" : "duplicate");
         return inserted.second;
     }
 
@@ -91,20 +81,17 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         const auto                  it = records_.find(trace_id);
         if (it == records_.end()) {
-            logEvent("finish", trace_id, State::UNKNOWN, "missing");
             return false;
         }
         auto& state = it->second.state;
         if (state == State::REJECTED) {
             // A late completion must not turn a missing record into a safety proof.
             touchMissing(trace_id, "finish");
-            logEvent("finish", trace_id, state, "rejection_retained");
             return true;
         }
         if (buffer_safe) {
             state = State::BUFFER_SAFE;
         }
-        logEvent("finish", trace_id, state, buffer_safe ? "safe_proof" : "no_safe_proof");
         return true;
     }
 
@@ -114,31 +101,25 @@ public:
 
     ForgetResult forget(const std::string& trace_id, bool force = false) {
         if (trace_id.empty()) {
-            logEvent("forget", trace_id, State::UNKNOWN, "invalid");
             return ForgetResult::INVALID;
         }
         std::lock_guard<std::mutex> lock(mutex_);
         const auto [it, inserted] = records_.try_emplace(trace_id, Record{State::REJECTED});
         if (inserted) {
             touchMissing(trace_id, "forget");
-            logEvent("forget", trace_id, State::REJECTED, "missing_admission_closed");
             return ForgetResult::DONE;
         }
         const auto& record = it->second;
         const auto state = record.state;
         if (state == State::REJECTED) {
-            logEvent("forget", trace_id, State::REJECTED, "fence_retained_cleanup_acknowledged");
             return ForgetResult::DONE;
         }
         if (state != State::BUFFER_SAFE && !force) {
-            logEvent("forget", trace_id, state, "retained");
             return ForgetResult::RUNNING;
         }
         if (force && record.read_recovery_cancelled)
             record.read_recovery_cancelled->store(true);
         records_.erase(it);
-        logged_query_states_.erase(trace_id);
-        logEvent("forget", trace_id, state, state == State::RUNNING ? "force_removed" : "removed");
         return ForgetResult::DONE;
     }
 
@@ -155,16 +136,12 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         for (size_t i = 0; i < trace_ids.size(); ++i) {
             if (trace_ids[i].empty()) {
-                logQuery(trace_ids[i], states[i]);
                 continue;
             }
             const auto inserted = records_.emplace(trace_ids[i], Record{State::REJECTED});
             states[i] = inserted.first->second.state;
             if (states[i] == State::REJECTED)
                 touchMissing(trace_ids[i], "query");
-            if (inserted.second)
-                logEvent("reject", trace_ids[i], states[i], "missing_admission_closed");
-            logQuery(trace_ids[i], states[i]);
         }
         return states;
     }
@@ -187,7 +164,6 @@ public:
             if (it != records_.end()) {
                 states[i] = it->second.state;
             }
-            logQuery(trace_ids[i], states[i]);
         }
         return states;
     }
@@ -227,7 +203,6 @@ public:
             const auto missing = missing_.find(*first);
             if (missing->second.expire_time <= now) {
                 records_.erase(*first);
-                logged_query_states_.erase(*first);
                 missing_.erase(missing);
                 missing_queue_.erase(first);
                 ++removed;
@@ -282,40 +257,6 @@ private:
         }
     }
 
-    // Log under the registry lock so begin/finish/forget/query ordering is
-    // unambiguous. Diagnostics must never affect completion evidence.
-    void logEvent(const char* event, const std::string& trace_id, State state, const char* result) const noexcept {
-        try {
-            const char* state_name = state == State::BUFFER_SAFE ? "BUFFER_SAFE" :
-                                     state == State::RUNNING ? "RUNNING" :
-                                     state == State::REJECTED ? "REJECTED" : "UNKNOWN";
-            RTP_LLM_LOG_INFO("transfer_lifecycle event=registry_%s trace=%s registry=%s state=%s result=%s",
-                              event, trace_id.c_str(), epoch_.c_str(), state_name, result);
-        } catch (...) {
-            // In particular, logging must not interrupt the safety callback.
-        }
-    }
-
-    void logQuery(const std::string& trace_id, State state) const noexcept {
-        try {
-            if (!Logger::getEngineLogger().isLevelEnabled(alog::LOG_LEVEL_INFO)) {
-                return;
-            }
-            const auto previous = logged_query_states_.find(trace_id);
-            if (previous != logged_query_states_.end() && previous->second == state) {
-                return;
-            }
-            // Emit the first observation and state changes, not every recovery
-            // poll. Bound diagnostic memory even for queries of unknown traces.
-            if (previous == logged_query_states_.end() && logged_query_states_.size() >= 4096) {
-                logged_query_states_.clear();
-            }
-            logged_query_states_[trace_id] = state;
-            logEvent("query", trace_id, state, state == State::UNKNOWN ? "missing" : "found");
-        } catch (...) {
-        }
-    }
-
     static std::string makeEpoch() {
         std::random_device random;
         std::string        epoch = "transfer-registry-";
@@ -331,7 +272,6 @@ private:
     std::list<std::string>                missing_queue_;
     std::unordered_map<std::string, MissingRecord> missing_;
     std::unordered_map<std::string, Record> records_;
-    mutable std::unordered_map<std::string, State> logged_query_states_;
 };
 
 }  // namespace rtp_llm

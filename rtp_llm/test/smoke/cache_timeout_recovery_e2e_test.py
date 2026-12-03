@@ -268,13 +268,13 @@ class CacheTimeoutRecoveryE2ETest(unittest.TestCase):
             ]
         return shlex.join(args)
 
-    def start_model(self, budget, label):
+    def start_model(self, budget, label, *, log_level="INFO"):
         args = self.server_args(budget, label)
         cpp_logs = self.output / (label + "_cpp")
         cpp_logs.mkdir(parents=True, exist_ok=True)
         config = self.root / (label + "_alog.conf")
         config.write_text(
-            "alog.rootLogger=INFO, engineAppender\n"
+            f"alog.rootLogger={log_level}, engineAppender\n"
             "alog.max_msg_len=2048000\n"
             "alog.appender.engineAppender=FileAppender\n"
             f"alog.appender.engineAppender.fileName={cpp_logs}/engine-%p.log\n"
@@ -291,7 +291,7 @@ class CacheTimeoutRecoveryE2ETest(unittest.TestCase):
                 # Per-process files avoid TP ranks interleaving long freeze
                 # records in their shared stdout stream.
                 "FT_SERVER_TEST": "0",
-                "LOG_LEVEL": "INFO",
+                "LOG_LEVEL": log_level,
                 **self.remote_env,
                 **(
                     {"kmonitorEnableLogFileSink": "true"}
@@ -313,7 +313,7 @@ class CacheTimeoutRecoveryE2ETest(unittest.TestCase):
         )
         response = requests.post(
             f"http://127.0.0.1:{server.port}/set_log_level",
-            json={"log_level": "INFO"},
+            json={"log_level": log_level},
             timeout=10,
         )
         response.raise_for_status()
@@ -563,7 +563,7 @@ class CacheTimeoutRecoveryE2ETest(unittest.TestCase):
         baseline.stop_server()
         for budget in OPTIONS.budgets:
             label = f"d2h_{budget}ms"
-            server = self.start_model(budget, label)
+            server = self.start_model(budget, label, log_level="DEBUG")
             try:
                 # 新进程中使用独立前缀，累积可淘汰 DEVICE 块；不靠 H2D 读取施压。
                 self.assert_outputs(reference, self.batch(server, label + "_evict"))
@@ -647,7 +647,7 @@ class CacheTimeoutRecoveryE2ETest(unittest.TestCase):
         covered = False
         for budget in OPTIONS.budgets:
             label = f"{OPTIONS.scenario}_{budget}ms"
-            server = self.start_model(budget, label)
+            server = self.start_model(budget, label, log_level="DEBUG")
             try:
                 if self.backend == "local":
                     self.assert_outputs(reference, self.batch(server, label + "_seed"))

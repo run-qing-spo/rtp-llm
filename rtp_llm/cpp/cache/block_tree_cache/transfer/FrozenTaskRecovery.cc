@@ -97,14 +97,11 @@ void logReleased(const FrozenTask& task, bool forced) noexcept {
     const auto snapshot = task.snapshot();
     const auto duration_ms = std::max<int64_t>(0, snapshot.released_at_us - snapshot.frozen_at_us) / 1000;
     try {
-        const auto description = task.debugString();
-        if (forced) {
-            RTP_LLM_LOG_WARNING("FrozenTask recovery forced release after timeout frozen_duration_ms=%lld %s",
-                                static_cast<long long>(duration_ms), description.c_str());
-        } else {
-            RTP_LLM_LOG_INFO("FrozenTask recovery released frozen_duration_ms=%lld %s",
-                             static_cast<long long>(duration_ms), description.c_str());
-        }
+        RTP_LLM_LOG(forced ? alog::LOG_LEVEL_WARN : alog::LOG_LEVEL_DEBUG,
+                    "FrozenTask recovery %s frozen_duration_ms=%lld %s",
+                    forced ? "forced release after timeout" : "released",
+                    static_cast<long long>(duration_ms),
+                    task.debugString().c_str());
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FrozenTask release logging failed: forced=%d frozen_duration_ms=%lld error=%s\n",
                      static_cast<int>(forced), static_cast<long long>(duration_ms), error.what());
@@ -286,18 +283,20 @@ FrozenTaskRecovery::runOnce(int query_timeout_ms, const std::function<bool()>& s
 }
 
 void FrozenTaskRecovery::logPending(const Summary& summary) noexcept {
-    if (summary.pending == 0 && summary.query_failed == 0 && !summary.source_failed && !summary.cleanup_failed)
+    const bool failed = summary.query_failed != 0 || summary.source_failed || summary.cleanup_failed;
+    if (summary.pending == 0 && !failed)
         return;
     const auto now = std::chrono::steady_clock::now();
     if (now < next_pending_log_)
         return;
     next_pending_log_ = now + std::chrono::seconds(60);
     try {
-        RTP_LLM_LOG_INFO("FrozenTask recovery pending inspected=%zu queried=%zu released=%zu pending=%zu "
-                         "query_failed=%zu source_failed=%d cleanup_failed=%d",
-                         summary.inspected, summary.queried, summary.released, summary.pending,
-                         summary.query_failed, static_cast<int>(summary.source_failed),
-                         static_cast<int>(summary.cleanup_failed));
+        RTP_LLM_LOG(failed ? alog::LOG_LEVEL_WARN : alog::LOG_LEVEL_DEBUG,
+                    "FrozenTask recovery pending inspected=%zu queried=%zu released=%zu pending=%zu "
+                    "query_failed=%zu source_failed=%d cleanup_failed=%d",
+                    summary.inspected, summary.queried, summary.released, summary.pending,
+                    summary.query_failed, static_cast<int>(summary.source_failed),
+                    static_cast<int>(summary.cleanup_failed));
     } catch (...) {
     }
 }

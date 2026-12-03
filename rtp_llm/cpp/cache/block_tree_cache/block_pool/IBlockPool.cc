@@ -37,11 +37,11 @@ IBlockPool::IBlockPool(std::shared_ptr<const BlockPoolConfigBase> config): confi
                            "frozen block abort ratios must be finite and satisfy 0 <= lower <= upper <= 1");
     effective_frozen_block_abort_ratio_ =
         sampledFrozenBlockAbortRatio(config_->frozen_block_abort_lower_ratio, config_->frozen_block_abort_upper_ratio);
-    RTP_LLM_LOG_INFO("pool [%s] frozen block abort ratio: lower=%.17g upper=%.17g effective=%.17g",
-                     config_->pool_name.c_str(),
-                     config_->frozen_block_abort_lower_ratio,
-                     config_->frozen_block_abort_upper_ratio,
-                     effective_frozen_block_abort_ratio_);
+    RTP_LLM_LOG_DEBUG("pool [%s] frozen block abort ratio: lower=%.17g upper=%.17g effective=%.17g",
+                      config_->pool_name.c_str(),
+                      config_->frozen_block_abort_lower_ratio,
+                      config_->frozen_block_abort_upper_ratio,
+                      effective_frozen_block_abort_ratio_);
     allocated_.assign(config_->physical_block_count, 0);
     tree_refcounts_.assign(config_->physical_block_count, 0);
     for (std::vector<uint32_t>& typed_refcounts : tree_refcounts_by_type_) {

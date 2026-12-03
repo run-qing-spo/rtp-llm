@@ -232,7 +232,7 @@ public:
                     frozen->freeze();
                     owner->retainFrozenTask(prepared_slot);
                     try {
-                        RTP_LLM_LOG_WARNING("KVCM READ frozen: %s", frozen->debugString().c_str());
+                        RTP_LLM_LOG_DEBUG("KVCM READ frozen: %s", frozen->debugString().c_str());
                     } catch (...) {
                         // Diagnostics cannot undo already retained custody.
                     }
@@ -695,10 +695,10 @@ public:
                          tp_rank,
                          parallelism_config_.tp_size,
                          group_policy_->debugString().c_str());
-        RTP_LLM_LOG_INFO("BlockTree KVCM quarantine guard, tp_rank=%ld abort_ratio=%.6f total_device_blocks=%zu",
-                         tp_rank,
-                         quarantine_abort_ratio_,
-                         total_device_block_count_);
+        RTP_LLM_LOG_DEBUG("BlockTree KVCM quarantine guard, tp_rank=%ld abort_ratio=%.6f total_device_blocks=%zu",
+                          tp_rank,
+                          quarantine_abort_ratio_,
+                          total_device_block_count_);
         reportQuarantineMetrics(/*generation=*/0, /*lease_count=*/0, /*block_count=*/0, {});
         return true;
     }
