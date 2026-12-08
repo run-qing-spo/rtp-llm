@@ -1,6 +1,18 @@
 load(":defs.bzl", "SMOKE_FRAMEWORK_DEPS", "custom_smoke_test", "smoke_test")
 package(default_visibility = ["//visibility:public"])
 
+sh_binary(
+    name = "pace_namespace_env",
+    testonly = True,
+    srcs = ["scripts/start_pace_smoke_namespace.sh"],
+    tags = ["manual"],
+    data = [
+        "scripts/start_pace_smoke.py",
+        "//3rdparty/pace_test_runtime:runtime",
+        "//tools:nvidia_wheel_env",
+    ],
+)
+
 custom_smoke_test(
     name = "chunked_multimodal",
     main = "chunked_multimodal_test.py",

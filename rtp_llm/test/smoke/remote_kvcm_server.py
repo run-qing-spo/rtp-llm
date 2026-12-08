@@ -46,7 +46,7 @@ class PaceFixture:
             raise ValueError("PACE fixture requires provider_status_urls")
         self.backend = "pace"
         self.storage_type = 3
-        self.media_type = 2
+        self.media_type = 0 if self.config.get("transport") == "aft" else 2
         self.instance_group = ""
 
     def check_services(self):
@@ -225,6 +225,10 @@ class RemoteKVCMServer:
     def http_port(self) -> int:
         return self._http_port
 
+    @property
+    def access_log_path(self) -> Path:
+        return Path(self._kvcm_src_logs_path) / "access.log"
+
     def address(self) -> str:
         return self._address
 
@@ -392,6 +396,14 @@ class RemoteKVCMServer:
             return
         self._server_process = None
         self._fault_trigger = False
+
+    def close(self):
+        try:
+            self.stop_server()
+        finally:
+            for lock in self._locks:
+                lock.__exit__(None, None, None)
+            self._locks.clear()
 
     def check_fault_injection(self):
         fault_map = {

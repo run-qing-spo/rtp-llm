@@ -191,6 +191,22 @@ def http_deps():
     )
 
     maybe(http_file,
+        name = "pace_provider_offline_sdk_x86",
+        urls = ["https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/kv_cache_manager/client/release/qwen4_dpsk_1116/1dcf928b-ea8b7d8a/kv-cache-manager-client-2026_11_20_16_05-cuda130.x86_64.rpm"],
+        sha256 = "93308ad49823ab1e94f2755cbbf6de530c9f2a5e739bcccb8982aff8dffba125",
+    )
+
+    maybe(http_archive,
+        name = "pace_provider_offline_manager_x86",
+        urls = ["https://hub.docker.alibaba-inc.com/v2/isearch/kv_cache_manager_prod_dashllm/blobs/sha256:a8332a4e6e44110cd4d299071c3c5320a90f736b141454733777f900062c6277"],
+        sha256 = "a8332a4e6e44110cd4d299071c3c5320a90f736b141454733777f900062c6277",
+        type = "tar",
+        strip_prefix = "home/admin/kv_cache_manager",
+        patch_cmds = ["tar -xzf kv_cache_manager_server.tar.gz"],
+        build_file_content = 'filegroup(name = "installation", srcs = ["bin/kv_cache_manager_bin"] + glob(["etc/*"]), visibility = ["//visibility:public"])',
+    )
+
+    maybe(http_file,
         name = "remote_kv_cache_manager_client_rpm_cuda130_x86",
         urls = [
             "https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/kv_cache_manager/client/kv-cache-manager-client-2026_10_13_22_33-79404320-cuda130.x86_64.rpm",

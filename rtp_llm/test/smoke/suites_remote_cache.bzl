@@ -1,4 +1,4 @@
-load("//rtp_llm/test/smoke:defs.bzl", "smoke_test")
+load("//rtp_llm/test/smoke:defs.bzl", "custom_smoke_test", "smoke_test")
 
 def _pace_smoke(name, task_info, smoke_args, gpu_type="L20_CU13",
                 kvcm_envs=[], kill_remote=False, sleep_time_qr=10):
@@ -68,6 +68,18 @@ REMOTE_CACHE_DEVICE_STORE_ARGS = (
 
 def remote_cache_suites():
     _pace_suites()
+    custom_smoke_test(
+        name = "remote_cache_pace_provider_offline",
+        main = "pace_provider_offline_test.py",
+        gpu_type = ["L20_CU13"],
+        tags = ["no-remote", "requires-pace", "exclusive"],
+        smoke_args = "--tp_size 1 --world_size 1 --role_type PREFILL --use_local 1 --cache_store_rdma_mode 0",
+        data = ["//rtp_llm:sdk", "remote_kvcm_server.py"] + select({
+            "//3rdparty/remote_kv_cache_manager:pace_provider_offline": [":pace_namespace_env", "@pace_provider_offline_manager_x86//:installation"],
+            "//conditions:default": [],
+        }),
+        deps = ["//rtp_llm:requests"],
+    )
 
     # PPU Remote Cache (with KVCM server)
     native.test_suite(

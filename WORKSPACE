@@ -72,6 +72,10 @@ load("@rtp_deps//:http.bzl", "http_deps")
 
 http_deps()
 
+load("//3rdparty/pace_test_runtime:repositories.bzl", "pace_test_deps")
+
+pace_test_deps()
+
 load("@rtp_deps//:git.bzl", "git_deps")
 
 git_deps()

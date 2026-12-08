@@ -1,5 +1,16 @@
 load("//bazel:defs.bzl", "rpm_library", "runfiles_alias")
 
+config_setting(
+    name = "pace_provider_offline",
+    define_values = {
+        "using_cuda": "true",
+        "using_cuda12": "true",
+        "using_cuda13_x86": "true",
+        "pace_provider_offline": "true",
+    },
+    visibility = ["//rtp_llm/test/smoke:__pkg__"],
+)
+
 rpm_library(
     name = "remote_kv_cache_manager_client",
     hdrs = [
@@ -13,6 +24,7 @@ rpm_library(
     include_prefix = "kvcm_client",
     lib_path = "lib",
     rpms = select({
+        ":pace_provider_offline": ["@pace_provider_offline_sdk_x86//file:file"],
         "@//:using_cuda13_x86": ["@remote_kv_cache_manager_client_rpm_cuda130_x86//file:file"],
         "@//:using_cuda13_arm": ["@remote_kv_cache_manager_client_rpm_cuda130_arm//file:file"],
         "@//:using_cuda12_9_x86": ["@remote_kv_cache_manager_client_rpm_cuda129_x86//file:file"],
