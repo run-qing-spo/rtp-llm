@@ -99,7 +99,7 @@ TEST(AlignedHostMemoryTest, TorchPinnedAllocatorRoundsLargeAllocationToPowerOfTw
     constexpr size_t kUsableBytes  = 33 * kMiB;
     constexpr size_t kAlignment    = 4096;
     constexpr size_t kRoundedBytes = 64 * kMiB;
-    ScopedEnvVar     pin_mode("RTP_LLM_HOST_BLOCK_POOL_PIN_MODE", "allocator");
+    ScopedEnvVar     pin_mode("RTP_LLM_HOST_BLOCK_POOL_PIN_MODE", "torch");
 
     auto* allocator = at::getHostAllocator(at::kCUDA);
     allocator->empty_cache();

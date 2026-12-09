@@ -30,7 +30,7 @@ enum class HostPinMode {
 #if USING_CUDA
     CUDA_ALLOCATOR,
 #endif
-    ALLOCATOR,
+    TORCH,
     REGISTER,
     MEMFD_REGISTER
 };
@@ -41,11 +41,11 @@ HostPinMode hostPinMode() {
 #if USING_CUDA
         return HostPinMode::CUDA_ALLOCATOR;
 #else
-        return HostPinMode::ALLOCATOR;
+        return HostPinMode::TORCH;
 #endif
     }
-    if (std::string(value) == "allocator") {
-        return HostPinMode::ALLOCATOR;
+    if (std::string(value) == "torch") {
+        return HostPinMode::TORCH;
     }
     if (std::string(value) == "register") {
         return HostPinMode::REGISTER;
@@ -54,7 +54,7 @@ HostPinMode hostPinMode() {
         return HostPinMode::MEMFD_REGISTER;
     }
     throw std::invalid_argument(std::string("invalid RTP_LLM_HOST_BLOCK_POOL_PIN_MODE='") + value
-                                + "', expected 'register', 'memfd_register', or 'allocator'");
+                                + "', expected 'register', 'memfd_register', or 'torch'");
 }
 
 void releaseRegisteredCpuMapping(void* ptr, size_t size_bytes) noexcept {
@@ -147,7 +147,7 @@ AlignedHostMemory::AlignedHostMemory(size_t usable_bytes, size_t alignment, cons
             pinned_allocation_.reset(allocation, [](void* ptr) { cudaFreeHost(ptr); });
         } else
 #endif
-            if (mode == HostPinMode::ALLOCATOR) {
+            if (mode == HostPinMode::TORCH) {
             backing_ =
                 torch::empty({static_cast<int64_t>(backing_bytes_)},
                              torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU).pinned_memory(true));
