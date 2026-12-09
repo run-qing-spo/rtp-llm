@@ -512,6 +512,9 @@ TEST_F(TransferWorkLoopTest, AdmissionRetriesOnlyFullOwnersAndPreservesUnaccepte
 TEST_F(TransferWorkLoopTest, RemoteWriteSharesEvictionAdmissionAndCompletesOnOwner) {
     initialize(1, 1);
     io->blocked = true;
+    std::atomic<size_t>          starts{0};
+    std::promise<std::thread::id> published;
+    auto                         completed = published.get_future();
     block_tree_cache_detail::ScopeRollback cleanup([&] {
         io->release();
         engine->shutdown();
@@ -519,9 +522,6 @@ TEST_F(TransferWorkLoopTest, RemoteWriteSharesEvictionAdmissionAndCompletesOnOwn
     auto active = engine->evict_loops_.front()->execute(writes());
     ASSERT_TRUE(io->waitWrites());
 
-    std::atomic<size_t>          starts{0};
-    std::promise<std::thread::id> published;
-    auto                         completed = published.get_future();
     RemoteTransferStart          start     = [&](TransferAsyncContext::DoneCallback complete) {
         ++starts;
         complete(TransferResult{});

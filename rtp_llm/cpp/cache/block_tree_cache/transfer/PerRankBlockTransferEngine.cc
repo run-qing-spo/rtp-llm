@@ -359,7 +359,6 @@ auto PerRankBlockTransferEngine::submitToLoop(TransferOperation operation, Submi
     const auto worker = loops.size() == 1 ? 0 : next.fetch_add(1, std::memory_order_relaxed) % loops.size();
     for (size_t offset = 0; offset < loops.size(); ++offset) {
         bool retryable = false;
-        // The last owner returns the final rejection and records it once.
         auto result = submit(*loops[(worker + offset) % loops.size()], offset + 1 < loops.size() ? &retryable : nullptr);
         if (!retryable)
             return result;
