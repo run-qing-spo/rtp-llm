@@ -43,7 +43,6 @@ public:
                        std::shared_ptr<kvcm::ClientWrapper>       client_wrapper   = nullptr,
                        std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter = nullptr);
     ~KVCMStorageBackend() override;
-    BlockTreeQueueSizes queueSizes() const override;
 
     struct ControlConfig {
         std::string              instance_group;

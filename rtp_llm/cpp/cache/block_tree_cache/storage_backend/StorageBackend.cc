@@ -173,6 +173,80 @@ StorageBackend::~StorageBackend() {
                             "StorageBackend must be shutdown before derived destruction");
 }
 
+BlockTreeQueueSizes StorageBackend::queueSizes() const {
+    auto sizes = executor_ ? executor_->queueSizes() : BlockTreeQueueSizes{};
+    if (remote_read_pool_)
+        sizes.load += remote_read_pool_->queueSizes().load;
+    if (remote_write_pool_)
+        sizes.background += remote_write_pool_->queueSizes().background;
+    return sizes;
+}
+
+void StorageBackend::setPayloadScheduler(PayloadScheduler scheduler) {
+    RTP_LLM_CHECK(!init_attempted_ && !payload_scheduler_);
+    payload_scheduler_ = std::move(scheduler);
+}
+
+void StorageBackend::configurePayloadExecutor(size_t workers, size_t capacity) {
+    RTP_LLM_CHECK(!init_attempted_ && !remote_read_pool_ && !remote_write_pool_);
+    remote_read_pool_ = std::make_unique<BlockTreeTaskPool>(workers, capacity, "remote_read");
+    remote_write_pool_ = std::make_unique<BlockTreeTaskPool>(workers, capacity, "remote_write");
+}
+
+bool StorageBackend::submitRemotePayload(TransferOperation operation,
+                                         TransferTask task,
+                                         PayloadIo io,
+                                         RemoteTransferDone done) {
+    auto* pool = operation == TransferOperation::LOAD ? remote_read_pool_.get() : remote_write_pool_.get();
+    if (pool == nullptr || !io || !done)
+        return false;
+
+    const auto task_class =
+        operation == TransferOperation::LOAD ? BlockTreeTaskClass::LOAD : BlockTreeTaskClass::BACKGROUND;
+    const auto deadline = task.deadline();
+    RemoteTransferStart start =
+        [pool, task_class, deadline, io = std::move(io)](TransferAsyncContext::DoneCallback complete) mutable {
+            auto on_timeout = [complete] {
+                auto result = TransferResult::executionException(true);
+                result.status.setErrorCode(ErrorCode::DEADLINE_EXCEEDED);
+                result.copy_error = CacheCopyError::NOT_EXECUTED;
+                complete(std::move(result));
+            };
+            return pool->submit(
+                task_class,
+                [io = std::move(io), complete = std::move(complete)] {
+                    TransferResult result;
+                    try {
+                        result = io();
+                    } catch (...) {
+                        result = TransferResult::executionException(false);
+                    }
+                    complete(std::move(result));
+                },
+                deadline,
+                std::move(on_timeout));
+        };
+    RemoteTransferDone finish = [this, done = std::move(done)](const TransferResult& result) {
+        block_tree_cache_detail::ScopeRollback retire([this] { taskFinished(); });
+        storage_backend_detail::invokeCallback(this, [&] { done(result); });
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        const bool draining = lifecycle_ == Lifecycle::STOPPING && storage_backend_detail::completing_backend == this;
+        if (lifecycle_ != Lifecycle::ACCEPTING && !draining)
+            return false;
+        ++in_flight_;
+    }
+    block_tree_cache_detail::ScopeRollback unsubmitted([this] { taskFinished(); });
+    const bool accepted = payload_scheduler_ ?
+        payload_scheduler_(operation, std::move(task), std::move(start), std::move(finish)) :
+        start([finish = std::move(finish)](TransferResult result) { finish(result); });
+    if (accepted)
+        unsubmitted.dismiss();
+    return accepted;
+}
+
 bool StorageBackend::init(const CacheConfig& cache_config, PoolsByTag pools_by_tag) {
     if (init_attempted_) {
         RTP_LLM_LOG_ERROR("StorageBackend initialization has already been attempted");
@@ -194,6 +268,10 @@ bool StorageBackend::init(const CacheConfig& cache_config, PoolsByTag pools_by_t
     cache_config_        = cache_config;
     pools_by_tag_        = std::move(pools_by_tag);
     const auto fail_init = [this] {
+        if (remote_read_pool_)
+            remote_read_pool_->shutdown();
+        if (remote_write_pool_)
+            remote_write_pool_->shutdown();
         shutdownImpl();
         pools_by_tag_.clear();
         cache_config_ = CacheConfig{};
@@ -210,7 +288,8 @@ bool StorageBackend::init(const CacheConfig& cache_config, PoolsByTag pools_by_t
     }
     bool started = false;
     try {
-        started = executor_->start();
+        started = (!remote_read_pool_ || remote_read_pool_->start())
+                  && (!remote_write_pool_ || remote_write_pool_->start()) && executor_->start();
     } catch (...) {}
     if (!started) {
         executor_->shutdown();
@@ -310,6 +389,10 @@ void StorageBackend::shutdown() {
         lifecycle_ = Lifecycle::FINALIZING;
     }
     executor->shutdown();
+    if (remote_read_pool_)
+        remote_read_pool_->shutdown();
+    if (remote_write_pool_)
+        remote_write_pool_->shutdown();
     shutdownImpl();
     // FROZEN references remain until the block pools are destroyed.
     {

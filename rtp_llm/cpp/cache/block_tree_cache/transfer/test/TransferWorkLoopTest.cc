@@ -509,6 +509,42 @@ TEST_F(TransferWorkLoopTest, AdmissionRetriesOnlyFullOwnersAndPreservesUnaccepte
     EXPECT_FALSE(rejected->success());
 }
 
+TEST_F(TransferWorkLoopTest, RemoteWriteSharesEvictionAdmissionAndCompletesOnOwner) {
+    initialize(1, 1);
+    io->blocked = true;
+    block_tree_cache_detail::ScopeRollback cleanup([&] {
+        io->release();
+        engine->shutdown();
+    });
+    auto active = engine->evict_loops_.front()->execute(writes());
+    ASSERT_TRUE(io->waitWrites());
+
+    std::atomic<size_t>          starts{0};
+    std::promise<std::thread::id> published;
+    auto                         completed = published.get_future();
+    RemoteTransferStart          start     = [&](TransferAsyncContext::DoneCallback complete) {
+        ++starts;
+        complete(TransferResult{});
+        return true;
+    };
+    RemoteTransferDone done = [&](const TransferResult& result) {
+        EXPECT_TRUE(result.ok());
+        published.set_value(std::this_thread::get_id());
+    };
+    EXPECT_FALSE(engine->submitRemote(TransferOperation::EVICT, makeTransferTask({}), start, done));
+    EXPECT_EQ(starts.load(), 0u);
+
+    io->release();
+    ASSERT_TRUE(await(active));
+    engine->waitForIdle();
+
+    ASSERT_TRUE(engine->submitRemote(TransferOperation::EVICT, makeTransferTask({}), std::move(start), std::move(done)));
+    ASSERT_EQ(completed.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(completed.get(), engine->evict_loops_.front()->thread_.get_id());
+    engine->waitForIdle();
+    EXPECT_EQ(starts.load(), 1u);
+}
+
 TEST_F(TransferWorkLoopTest, FullOwnerRetriesOtherOwnersUntilDirectionCapacityIsExhausted) {
     initialize(5, 1, 1, 3);
     for (size_t worker = 0; worker < 3; ++worker) {

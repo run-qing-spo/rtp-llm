@@ -20,7 +20,7 @@
 #include "rtp_llm/cpp/cache/KVCacheResource.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/DeviceBlockPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackendExecutor.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferTypes.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferAsyncContext.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 
 class RemoteOperationRequestPB;
@@ -176,9 +176,10 @@ public:
     virtual ~StorageBackend();
     // Atomic replacement allows attaching the cache reporter before or after init.
     void                        setStageMetricsReporter(std::shared_ptr<BlockTreeCacheMetricsReporter> reporter);
-    virtual BlockTreeQueueSizes queueSizes() const {
-        return executor_ ? executor_->queueSizes() : BlockTreeQueueSizes{};
-    }
+    virtual BlockTreeQueueSizes queueSizes() const;
+    using PayloadScheduler =
+        std::function<bool(TransferOperation, TransferTask, RemoteTransferStart, RemoteTransferDone)>;
+    void setPayloadScheduler(PayloadScheduler scheduler);
 
     // Initialization is single-attempt. A failed start may permanently stop
     // an injected executor; create a fresh backend/executor to retry.
@@ -203,6 +204,9 @@ public:
 
 protected:
     using Task = StorageBackendExecutor::Task;
+    using PayloadIo = std::function<TransferResult()>;
+    void configurePayloadExecutor(size_t workers, size_t capacity);
+    bool submitRemotePayload(TransferOperation operation, TransferTask task, PayloadIo io, RemoteTransferDone done);
     // The completion callable only checks results and updates local state; it
     // must not start blocking I/O on the RPC completion/settlement thread.
     using ReadCompletion = std::function<void(Task)>;
@@ -275,6 +279,8 @@ private:
     std::atomic<bool>                              remote_cache_enabled_{true};
     PoolsByTag                                     pools_by_tag_;
     std::shared_ptr<StorageBackendExecutor>        executor_;
+    PayloadScheduler                               payload_scheduler_;
+    std::unique_ptr<BlockTreeTaskPool>              remote_read_pool_, remote_write_pool_;
     std::shared_ptr<BlockTreeCacheMetricsReporter> stage_metrics_reporter_;
     std::atomic<bool>                              stage_metrics_enabled_{false};
     const int64_t                                  world_rank_;

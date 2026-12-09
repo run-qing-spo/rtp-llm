@@ -48,6 +48,7 @@ public:
 
     std::shared_ptr<TransferAsyncContext> execute(
         TransferTask task, std::shared_ptr<TransferBufferSafetyTracker> safety = nullptr);
+    bool submitRemote(TransferOperation operation, TransferTask task, RemoteTransferStart start, RemoteTransferDone done);
     size_t batchLimit() const noexcept {
         return max_descriptors_per_batch_;
     }
@@ -79,6 +80,9 @@ public:
     }
 
 private:
+    template<typename Submit>
+    auto submitToLoop(TransferOperation operation, Submit submit);
+
     virtual std::shared_ptr<TransferAsyncContext> executeBatch(TransferTask task);
 
     std::vector<GroupSetPtr> group_sets_;

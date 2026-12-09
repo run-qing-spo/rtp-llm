@@ -23,6 +23,9 @@ public:
     }
 };
 
+using RemoteTransferStart = std::function<bool(TransferAsyncContext::DoneCallback)>;
+using RemoteTransferDone = std::function<void(const TransferResult&)>;
+
 class CompletedTransferAsyncContext final: public TransferAsyncContext {
 public:
     explicit CompletedTransferAsyncContext(TransferResult                        result,

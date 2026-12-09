@@ -35,6 +35,8 @@ public:
     void
     runTransfer(TransferTask task, TransferDoneCallback callback, const char* completion_operation = nullptr) const;
 
+    bool submitRemote(TransferOperation operation, TransferTask task, RemoteTransferStart start, RemoteTransferDone done) const;
+
     void                cancelPendingStagingTransfers() const;
     BlockTreeQueueSizes queueSizes() const;
 

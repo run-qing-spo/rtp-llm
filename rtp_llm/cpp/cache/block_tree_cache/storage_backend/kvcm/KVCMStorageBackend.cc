@@ -31,7 +31,6 @@
 #include "kvcm_client/HostCacheStateCompat.h"
 #include "kvcm_client/TransferClientCompat.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/metrics/BlockTreeCacheMetricsReporter.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/ClientWrapper.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/GroupPolicy.h"
@@ -134,7 +133,7 @@ public:
         TIMEOUT
     };
 
-    Impl(const KVCMStorageBackend&                  backend,
+    Impl(KVCMStorageBackend&                        backend,
          const KVCacheConfig&                       kv_cache_config,
          const RuntimeConfig&                       runtime_config,
          const ParallelismConfig&                   parallelism_config,
@@ -336,20 +335,6 @@ public:
             return false;
         }
         control_config_     = std::move(control_config);
-        const auto capacity = kv_cache_config_.kvcm_asyncwrapper_queue_size;
-        if (parallelism_config_.tp_size > 1) {
-            const auto workers  = kv_cache_config_.kvcm_storage_thread_num;
-            local_payload_pool_ = std::make_unique<BlockTreeTaskPool>(workers, capacity, "remote_read");
-            rank_write_pool_    = std::make_unique<BlockTreeTaskPool>(workers, capacity, "remote_write");
-        } else if (parallelism_config_.tp_size == 1 && !broadcast_manager_) {
-            local_payload_pool_ = std::make_unique<BlockTreeTaskPool>(
-                kv_cache_config_.kvcm_asyncwrapper_thread_num, capacity, "remote_payload");
-        }
-        if ((local_payload_pool_ && !local_payload_pool_->start())
-            || (rank_write_pool_ && !rank_write_pool_->start())) {
-            RTP_LLM_LOG_ERROR("failed to start KVCM payload workers");
-            return false;
-        }
         const auto tp_rank = parallelism_config_.tp_rank;
         RTP_LLM_LOG_INFO("BlockTree KVCM storage backend initialized, tp_rank=%ld tp_size=%ld policy={%s}",
                          tp_rank,
@@ -1126,40 +1111,48 @@ public:
         }
         const auto timeout_ms = request.timeout_ms() > 0 ? request.timeout_ms() : kv_cache_config_.kvcm_task_timeout_ms;
         const TransferTask task({}, std::chrono::milliseconds(timeout_ms));
-        if (!rank_write_pool_ || request.timeout_ms() < 0) {
+        if (request.timeout_ms() < 0) {
             unsubmitted.dismiss();
             return executePayload(request, response, task, nullptr, std::move(execution));
         }
 
-        // The synchronous RPC owns request and response until this job returns.
-        // Start the budget at admission; an expired job never accesses buffers.
-        auto&      pool       = read ? *local_payload_pool_ : *rank_write_pool_;
-        const auto task_class = read ? BlockTreeTaskClass::LOAD : BlockTreeTaskClass::BACKGROUND;
         response.set_sdk_failed(false);
         response.set_payload_buffer_safe(true);
         try {
-            auto work = std::make_shared<std::packaged_task<bool()>>(
-                [&] { return executePayload(request, response, task, nullptr, execution); });
-            auto                  done   = work->get_future();
-            std::function<void()> run    = [work] { (*work)(); };
-            std::function<void()> expire = run;
-            unsubmitted.dismiss();
-            bool accepted;
-            try {
-                accepted = pool.submit(task_class, std::move(run), task.deadline(), std::move(expire));
-            } catch (...) {
-                // BlockTreeTaskPool only throws before enqueueing. A worker may
-                // otherwise begin before submit returns, so do not infer from timing.
-                if (execution)
-                    execution->proof->report(true);
-                throw;
+            auto       published  = std::make_shared<std::promise<bool>>();
+            auto       completion = published->get_future();
+            const auto operation = read ? TransferOperation::LOAD : TransferOperation::EVICT;
+            if (backend_.submitRemotePayload(
+                    operation,
+                    task,
+                    [&] {
+                        const bool success = executePayload(request, response, task, nullptr, execution);
+                        auto result = success ? rtp_llm::TransferResult{} :
+                                                rtp_llm::TransferResult::executionException(response.payload_buffer_safe());
+                        result.buffer_safe = response.payload_buffer_safe();
+                        return result;
+                    },
+                    [&, published](const rtp_llm::TransferResult& result) {
+                        if (result.copy_error == CacheCopyError::NOT_EXECUTED) {
+                            if (execution)
+                                execution->proof->report(true);
+                            response.set_transfer_status(result.status.code() == ErrorCode::DEADLINE_EXCEEDED ?
+                                                             REMOTE_TRANSFER_STATUS_TIMEOUT :
+                                                             REMOTE_TRANSFER_STATUS_FAILED);
+                        } else if (!result.ok()
+                                   && response.transfer_status() != REMOTE_TRANSFER_STATUS_TIMEOUT) {
+                            response.set_transfer_status(REMOTE_TRANSFER_STATUS_FAILED);
+                        }
+                        published->set_value(result.ok());
+                    })) {
+                unsubmitted.dismiss();
+                return completion.get();
             }
-            if (accepted)
-                return done.get();
-            if (execution)
-                execution->proof->report(true);
+            if (task.expired()) {
+                response.set_transfer_status(REMOTE_TRANSFER_STATUS_TIMEOUT);
+                return false;
+            }
         } catch (...) {
-            // executePayload records buffer safety even when the SDK throws.
             RTP_LLM_LOG_WARNING("KVCM rank payload execution failed");
         }
         response.set_transfer_status(REMOTE_TRANSFER_STATUS_FAILED);
@@ -1230,28 +1223,8 @@ public:
         return result == TransferResult::SUCCESS;
     }
 
-    BlockTreeQueueSizes localPayloadQueueSizes() const {
-        auto sizes = local_payload_pool_ ? local_payload_pool_->queueSizes() : BlockTreeQueueSizes{};
-        if (rank_write_pool_)
-            sizes.background += rank_write_pool_->queueSizes().background;
-        return sizes;
-    }
-
     void shutdown() noexcept {
         payload_stopped_.store(true, std::memory_order_release);
-        // Incoming rank RPCs can still be waiting on either payload queue.
-        // Close both queues to new work, then drain them before closing the client.
-        const std::array<BlockTreeTaskPool*, 2> pools{local_payload_pool_.get(), rank_write_pool_.get()};
-        for (auto* pool : pools) {
-            if (pool)
-                pool->stopAdmission();
-        }
-        for (auto* pool : pools) {
-            if (pool) {
-                pool->waitForIdle();
-                pool->shutdown();
-            }
-        }
         if (client_wrapper_) {
             client_wrapper_->shutdown();
         }
@@ -1839,18 +1812,17 @@ private:
             return;
         }
 
-        RTP_LLM_CHECK(local_payload_pool_ && requests.size() == 1);
+        RTP_LLM_CHECK(requests.size() == 1);
         struct LocalResult {
             std::vector<FunctionResponsePB> responses;
             std::exception_ptr              error;
             bool                            touched{false};
             bool                            sdk_failed{false};
         };
-        const auto       task_class = requests.front().remote_request().op() == REMOTE_OPERATION_READ ?
-                                          BlockTreeTaskClass::LOAD :
-                                          BlockTreeTaskClass::BACKGROUND;
-        const auto       deadline   = request.transfer_task->deadline();
-        auto             local      = std::make_shared<LocalResult>();
+        const auto operation = requests.front().remote_request().op() == REMOTE_OPERATION_READ ?
+                                   TransferOperation::LOAD :
+                                   TransferOperation::EVICT;
+        auto             local = std::make_shared<LocalResult>();
         ReadExecutionPtr execution;
         if (requests.front().remote_request().op() == REMOTE_OPERATION_READ) {
             RemoteOperationResponsePB admission_response;
@@ -1871,40 +1843,31 @@ private:
                 std::rethrow_exception(local->error);
             return std::move(local->responses);
         });
-        // complete owns the StorageRequest and its pins through settlement.
-        std::function<void()> run =
-            [this, requests = std::move(requests), &request, local, complete, execution, read_trace]() mutable {
-                try {
-                    local->responses =
-                        dispatchRequests(requests, request, local->touched, local->sdk_failed, execution, read_trace);
-                } catch (...) {
-                    local->error = std::current_exception();
-                }
-                complete();
-            };
-        std::function<void()> expire =
-            [local, error = buffer_safe_failure_, complete = std::move(complete), execution]() mutable {
+        auto run = [this, requests = std::move(requests), &request, local, execution, read_trace]() mutable {
+            try {
+                local->responses =
+                    dispatchRequests(requests, request, local->touched, local->sdk_failed, execution, read_trace);
+            } catch (...) {
+                local->error = std::current_exception();
+            }
+            auto result = local->error ? rtp_llm::TransferResult::executionException(!local->touched) :
+                                         rtp_llm::TransferResult{};
+            result.buffer_safe = !local->touched;
+            return result;
+        };
+        auto finish = [local, error = buffer_safe_failure_, complete = std::move(complete), execution](
+                          const rtp_llm::TransferResult& result) mutable {
+            if (result.copy_error == CacheCopyError::NOT_EXECUTED) {
                 if (execution)
                     execution->proof->report(true);
-                local->error = error;  // Expired in the queue, before any buffer access.
-                complete();
-            };
-        unsubmitted.dismiss();
-        bool accepted;
-        try {
-            accepted = local_payload_pool_->submit(task_class, std::move(run), deadline, std::move(expire));
-        } catch (...) {
-            // submit can throw only before enqueueing; its callbacks were
-            // already allocated above and may run before a successful return.
-            if (execution)
-                execution->proof->report(true);
-            throw;
-        }
-        if (!accepted) {
-            if (execution)
-                execution->proof->report(true);
+                local->error = error;
+            }
+            complete();
+        };
+        if (!backend_.submitRemotePayload(operation, *request.transfer_task, std::move(run), std::move(finish))) {
             throw StorageOperationBufferSafeFailure("KVCM local payload queue rejected transfer");
         }
+        unsubmitted.dismiss();
     }
 
     std::shared_ptr<PayloadResult> dispatchRemoteRequests(std::vector<FunctionRequestPB>& requests,
@@ -2062,7 +2025,7 @@ private:
     }
 
 private:
-    const KVCMStorageBackend&           backend_;
+    KVCMStorageBackend&                 backend_;
     std::shared_ptr<BlockTreeReclaimer> reclaimer_;
     KVCacheConfig                       kv_cache_config_;
     RuntimeConfig                       runtime_config_;
@@ -2072,8 +2035,6 @@ private:
     std::atomic<bool>                   payload_stopped_{false};
     std::mutex                          recovery_discard_mutex_;
     std::unordered_set<std::string>     pending_recovery_discards_;
-    std::unique_ptr<BlockTreeTaskPool>  local_payload_pool_;
-    std::unique_ptr<BlockTreeTaskPool>  rank_write_pool_;
     const std::exception_ptr            buffer_safe_failure_ = std::make_exception_ptr(
         StorageOperationBufferSafeFailure("KVCM payload was not submitted or completed unsuccessfully"));
     const std::exception_ptr completion_unknown_failure_ = std::make_exception_ptr(
@@ -2119,7 +2080,11 @@ KVCMStorageBackend::KVCMStorageBackend(const KVCacheConfig&                     
                                  std::move(broadcast_manager),
                                  std::move(client_wrapper),
                                  std::move(metrics_reporter),
-                                 gdr_enabled)) {}
+                                 gdr_enabled)) {
+    const auto workers = parallelism_config.tp_size > 1 ? kv_cache_config.kvcm_storage_thread_num :
+                                                          kv_cache_config.kvcm_asyncwrapper_thread_num;
+    configurePayloadExecutor(workers, kv_cache_config.kvcm_asyncwrapper_queue_size);
+}
 
 KVCMStorageBackend::KVCMStorageBackend(const KVCacheConfig&                       kv_cache_config,
                                        const RuntimeConfig&                       runtime_config,
@@ -2138,14 +2103,6 @@ KVCMStorageBackend::KVCMStorageBackend(const KVCacheConfig&                     
                        std::move(client_wrapper)) {}
 
 KVCMStorageBackend::~KVCMStorageBackend() = default;
-
-BlockTreeQueueSizes KVCMStorageBackend::queueSizes() const {
-    auto       sizes = StorageBackend::queueSizes();
-    const auto local = impl_->localPayloadQueueSizes();
-    sizes.load += local.load;
-    sizes.background += local.background;
-    return sizes;
-}
 
 std::optional<KVCMStorageBackend::ControlConfig> KVCMStorageBackend::controlConfig() const {
     return impl_->controlConfig();

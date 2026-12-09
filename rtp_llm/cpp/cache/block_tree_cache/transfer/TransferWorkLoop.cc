@@ -159,6 +159,20 @@ TransferWorkLoop::reject(const TransferTask& task, const char* message, ErrorCod
 
 std::shared_ptr<TransferAsyncContext>
 TransferWorkLoop::execute(TransferTask&& task, BeforeCompleteCallback&& before_complete, bool* retryable) {
+    return enqueue(task, before_complete, retryable, nullptr);
+}
+
+bool TransferWorkLoop::submitRemote(TransferTask& task,
+                                    RemoteTransferStart& start,
+                                    RemoteTransferDone& done,
+                                    bool* retryable) {
+    return enqueue(task, done, retryable, &start) != nullptr;
+}
+
+std::shared_ptr<TransferAsyncContext> TransferWorkLoop::enqueue(TransferTask& task,
+                                                               BeforeCompleteCallback& before_complete,
+                                                               bool* retryable,
+                                                               RemoteTransferStart* remote_start) {
     if (retryable) {
         *retryable = false;
     }
@@ -168,13 +182,18 @@ TransferWorkLoop::execute(TransferTask&& task, BeforeCompleteCallback&& before_c
     });
     return abortOnOom([&]() -> std::shared_ptr<TransferAsyncContext> {
         const auto count = task.descriptors().size();
-        if (!count)
+        if (!count && !remote_start)
             return reject(task, "empty WorkLoop transfer", ErrorCode::INVALID_PARAMS);
-        if (task.expired())
+        if (task.expired()) {
+            if (remote_start)
+                return nullptr;
             return reject(task, "transfer expired before WorkLoop admission", ErrorCode::DEADLINE_EXCEEDED);
+        }
         std::unique_lock<std::mutex> lock(mutex_);
         if (!accepting_) {
             lock.unlock();
+            if (remote_start)
+                return nullptr;
             return reject(task, "async transfer owner stopped", ErrorCode::EXECUTION_EXCEPTION);
         }
         if (entry_count_ == capacity_) {
@@ -184,6 +203,8 @@ TransferWorkLoop::execute(TransferTask&& task, BeforeCompleteCallback&& before_c
                 return nullptr;
             }
             lock.unlock();
+            if (remote_start)
+                return nullptr;
             return reject(task, "RESOURCE_EXHAUSTED: async transfer queue full", ErrorCode::EXECUTION_EXCEPTION);
         }
         // Admission and the move are atomic with respect to competing submitters
@@ -199,6 +220,10 @@ TransferWorkLoop::execute(TransferTask&& task, BeforeCompleteCallback&& before_c
                                              total_timer.startSteadyUs());
         Entries incoming;
         incoming.push_back(std::make_unique<Entry>(std::move(task), std::move(before_complete)));
+        if (remote_start) {
+            incoming.front()->remote_start = std::move(*remote_start);
+            incoming.front()->step = Step::REMOTE_IO;
+        }
         incoming.front()->task_timer              = std::move(total_timer);
         incoming.front()->queue_or_finalize_timer = std::move(queue_or_finalize_timer);
         auto context                              = incoming.front()->context;
@@ -292,6 +317,8 @@ bool TransferWorkLoop::plan(Entry& entry) {
             return false;
         }
     }
+    if (entry.step == Step::REMOTE_IO)
+        return true;
     const auto& descriptors = entry.task.descriptors();
     const auto& first       = descriptors.front();
     const bool  combined    = first.source_tier == Tier::DISK && first.target_tier == Tier::DEVICE;
@@ -405,7 +432,22 @@ void TransferWorkLoop::tryStep(Entry& entry) {
                                     CacheCopyError::NOT_EXECUTED)));
             return;
         }
-        if (entry.step == Step::PLAIN_DEVICE_COPY)
+        if (entry.step == Step::REMOTE_IO) {
+            startStepTimer(entry, "remote_io");
+            bool accepted = false;
+            try {
+                accepted = entry.remote_start([this, &entry](TransferResult result) {
+                    recordResult(entry, std::move(result));
+                    publishIoCompletion(entry);
+                });
+            } catch (...) {}
+            if (!accepted) {
+                fail(entry,
+                     unsubmittedResult(TransferResult(
+                         ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "remote I/O submission rejected"),
+                         CacheCopyError::NOT_EXECUTED)));
+            }
+        } else if (entry.step == Step::PLAIN_DEVICE_COPY)
             submitPlainDeviceCopy(entry);
         else if (isDeviceCopy(entry.step))
             submitCrc(entry);
@@ -601,22 +643,26 @@ void TransferWorkLoop::submitDisk(Entry& entry) {
 
 void TransferWorkLoop::publishDisk(Entry& entry, BlockIOStatus status) noexcept {
     recordDiskResult(entry, status);
+    publishIoCompletion(entry);
+}
+
+void TransferWorkLoop::publishIoCompletion(Entry& entry) noexcept {
     // Hold the lock from publication through the final notification so the owner
     // cannot release admission or exit before this callback finishes accessing the WorkLoop.
     std::lock_guard<std::mutex> lock(mutex_);
-    disk_completed_.push(entry);
+    io_completed_.push(entry);
     // Do not touch entry after publication: the owner may already consume it.
     cv_.notify_all();
 }
 
 void TransferWorkLoop::pollOnce() {
     expireResourceWaiters();
-    Queue disk_completed;
+    Queue io_completed;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        disk_completed = disk_completed_.take();
+        io_completed = io_completed_.take();
     }
-    while (auto* entry = disk_completed.pop())
+    while (auto* entry = io_completed.pop())
         completed_.push(*entry);
     has_crc_pending_ = crc_ && crc_->poll();
     auto completed   = completed_.take();
@@ -678,6 +724,10 @@ void TransferWorkLoop::consumeStage(Entry& entry) {
     entry.step_timer.finishAtSteady(end_us, terminal.ok());
     entry.step_timer   = {};
     entry.step_started = false;
+    if (entry.step == Step::REMOTE_IO) {
+        finish(entry);
+        return;
+    }
     if (!terminal.ok()) {
         entry.batch_timer.finishAtSteady(end_us, false);
         entry.task_timer.finishAtSteady(end_us, false);
@@ -813,12 +863,12 @@ void TransferWorkLoop::run() {
         }
         if (cancel)
             cancelStaging();
-        Queue cuda_work, disk_work;
+        Queue cuda_work, io_work;
         auto  ready = ready_.take();
         while (auto* entry = ready.pop()) {
             withEntry(*entry, [&] {
                 if (plan(*entry))
-                    (isDeviceCopy(entry->step) ? cuda_work : disk_work).push(*entry);
+                    (isDeviceCopy(entry->step) ? cuda_work : io_work).push(*entry);
             });
         }
         auto submit = [&](Queue& work) {
@@ -826,19 +876,19 @@ void TransferWorkLoop::run() {
                 tryStep(*entry);
         };
         if (operation_ == TransferOperation::LOAD) {
-            submit(disk_work);
+            submit(io_work);
             submit(cuda_work);
         } else {
             submit(cuda_work);
-            submit(disk_work);
+            submit(io_work);
         }
         pollOnce();
         std::unique_lock<std::mutex> lock(mutex_);
-        if (!accepting_ && entry_count_ == 0 && incoming_.empty() && disk_completed_.empty())
+        if (!accepting_ && entry_count_ == 0 && incoming_.empty() && io_completed_.empty())
             return;
         if (ready_.empty() && completed_.empty() && !has_crc_pending_) {
             const auto wake_up = [this] {
-                return !incoming_.empty() || !disk_completed_.empty() || cancel_staging_
+                return !incoming_.empty() || !io_completed_.empty() || cancel_staging_
                        || (!accepting_ && entry_count_ == 0);
             };
             if (wait_deadlines_.empty()) {

@@ -352,6 +352,21 @@ std::shared_ptr<TransferAsyncContext> PerRankBlockTransferEngine::execute(
     return context;
 }
 
+template<typename Submit>
+auto PerRankBlockTransferEngine::submitToLoop(TransferOperation operation, Submit submit) {
+    auto&      loops  = operation == TransferOperation::LOAD ? load_loops_ : evict_loops_;
+    auto&      next   = operation == TransferOperation::LOAD ? next_load_ : next_evict_;
+    const auto worker = loops.size() == 1 ? 0 : next.fetch_add(1, std::memory_order_relaxed) % loops.size();
+    for (size_t offset = 0; offset < loops.size(); ++offset) {
+        bool retryable = false;
+        // The last owner returns the final rejection and records it once.
+        auto result = submit(*loops[(worker + offset) % loops.size()], offset + 1 < loops.size() ? &retryable : nullptr);
+        if (!retryable)
+            return result;
+    }
+    return decltype(submit(*loops.front(), nullptr)){};
+}
+
 std::shared_ptr<TransferAsyncContext> PerRankBlockTransferEngine::executeBatch(TransferTask task) {
     block_tree_cache_detail::ScopeRollback unsubmitted([proof = task.completionProof()] {
         if (proof)
@@ -373,21 +388,20 @@ std::shared_ptr<TransferAsyncContext> PerRankBlockTransferEngine::executeBatch(T
     if ((source == Tier::DEVICE || target == Tier::DEVICE) && !group_set->crcEnabled()
         && !isPlainDeviceTransferGroup(*group_set))
         return invalidTransferContext(task);
-    auto&      loops  = isLoadTransfer(source, target) ? load_loops_ : evict_loops_;
-    auto&      next   = isLoadTransfer(source, target) ? next_load_ : next_evict_;
-    const auto worker = loops.size() == 1 ? 0 : next.fetch_add(1, std::memory_order_relaxed) % loops.size();
-    std::shared_ptr<TransferAsyncContext> context;
     unsubmitted.dismiss();
-    for (size_t offset = 0; offset < loops.size(); ++offset) {
-        bool retryable = false;
-        // The last owner returns the final rejection and records it once.
-        context = loops[(worker + offset) % loops.size()]->execute(
-            std::move(task), {}, offset + 1 < loops.size() ? &retryable : nullptr);
-        if (!retryable) {
-            break;
-        }
-    }
-    return context;
+    const auto operation = isLoadTransfer(source, target) ? TransferOperation::LOAD : TransferOperation::EVICT;
+    return submitToLoop(operation, [&](TransferWorkLoop& loop, bool* retryable) {
+        return loop.execute(std::move(task), {}, retryable);
+    });
+}
+
+bool PerRankBlockTransferEngine::submitRemote(TransferOperation operation,
+                                              TransferTask      task,
+                                              RemoteTransferStart start,
+                                              RemoteTransferDone  done) {
+    return submitToLoop(operation, [&](TransferWorkLoop& loop, bool* retryable) {
+        return loop.submitRemote(task, start, done, retryable);
+    });
 }
 
 void PerRankBlockTransferEngine::waitForIdle() {

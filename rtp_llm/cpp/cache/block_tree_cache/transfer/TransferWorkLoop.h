@@ -33,7 +33,7 @@ class DiskIOExecutor;
 class TransferWorkLoop {
 public:
     using StagingPools           = std::map<const DiskBlockPool*, std::shared_ptr<HostStagingBlockPool>>;
-    using BeforeCompleteCallback = std::function<void(const TransferResult&)>;
+    using BeforeCompleteCallback = RemoteTransferDone;
 
     TransferWorkLoop(std::vector<GroupSetPtr>                       groups,
                      std::unique_ptr<CrcCopyExecutor>               crc,
@@ -58,6 +58,7 @@ public:
     // returns a completed failure and records one rejected observation.
     std::shared_ptr<TransferAsyncContext>
     execute(TransferTask&& task, BeforeCompleteCallback&& before_complete = {}, bool* retryable = nullptr);
+    bool submitRemote(TransferTask& task, RemoteTransferStart& start, RemoteTransferDone& done, bool* retryable);
     // Fixed limit supplied by PerRank for both operation owners.
     size_t batchLimit() const noexcept {
         return batch_limit_;
@@ -73,6 +74,10 @@ public:
     size_t outstandingBatches() const;
 
 private:
+    std::shared_ptr<TransferAsyncContext> enqueue(TransferTask&           task,
+                                                  BeforeCompleteCallback& before_complete,
+                                                  bool*                   retryable,
+                                                  RemoteTransferStart*    remote_start);
     std::shared_ptr<TransferAsyncContext> reject(const TransferTask& task, const char* message, ErrorCode code);
     struct Entry;
     using Entries       = std::list<std::unique_ptr<Entry>>;
@@ -91,6 +96,7 @@ private:
         Queue  take();
     };
     enum class Step {
+        REMOTE_IO,
         DISK_READ,
         DISK_WRITE,
         CRC_LOAD,
@@ -107,6 +113,7 @@ private:
         // Latest step status and one result per descriptor in this batch.
         TransferResult                              result;
         BeforeCompleteCallback                      before_complete;
+        RemoteTransferStart                         remote_start;
         Step                                        step{Step::DISK_READ};  // Set by the initial plan.
         std::vector<HostBufferView>                 hosts;
         HostStagingBlockPool::HostStagingBlockBatch staging;
@@ -136,6 +143,7 @@ private:
     void               submitPlainDeviceCopy(Entry& entry);
     void               submitDisk(Entry& entry);
     void               publishDisk(Entry& entry, BlockIOStatus status) noexcept;
+    void               publishIoCompletion(Entry& entry) noexcept;
     void               pollOnce();
     static void        recordDiskResult(Entry& entry, BlockIOStatus status) noexcept;
     static void        recordResult(Entry& entry, TransferResult result) noexcept;
@@ -210,7 +218,7 @@ private:
     bool                    accepting_{true}, cancel_staging_{false};
     size_t                  entry_count_{0};
     Entries                 incoming_;
-    Queue                   disk_completed_;
+    Queue                   io_completed_;
 
     // ==================== Lifecycle: caller-serialized ====================
     // start() runs once before external use; the lifecycle caller serializes shutdown/join.

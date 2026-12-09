@@ -267,6 +267,19 @@ void BlockTransferDispatcher::runTransfer(TransferTask         task,
     registerTargetsAndSubmitTransfer(std::move(task), std::move(callback), completion_operation);
 }
 
+bool BlockTransferDispatcher::submitRemote(TransferOperation operation,
+                                            TransferTask task,
+                                            RemoteTransferStart start,
+                                            RemoteTransferDone done) const {
+    const auto ticket = trackTransfer();
+    return per_rank_engine_->submitRemote(operation,
+                                          std::move(task),
+                                          std::move(start),
+                                          [ticket, done = std::move(done)](const TransferResult& result) {
+                                              done(result);
+                                          });
+}
+
 void BlockTransferDispatcher::cancelPendingStagingTransfers() const {
     per_rank_engine_->cancelPendingStagingTransfers();
 }

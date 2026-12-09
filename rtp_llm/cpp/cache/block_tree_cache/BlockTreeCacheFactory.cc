@@ -713,6 +713,16 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
 
     auto tree = std::make_unique<BlockTree>(std::move(group_sets));
 
+    if (storage_backend) {
+        storage_backend->setPayloadScheduler(
+            [dispatcher = transfer_dispatcher.get()](TransferOperation operation,
+                                                      TransferTask task,
+                                                      RemoteTransferStart start,
+                                                      RemoteTransferDone done) {
+                return dispatcher->submitRemote(operation, std::move(task), std::move(start), std::move(done));
+            });
+    }
+
     auto result = std::make_shared<BlockTreeCache>(std::move(tree),
                                                    std::move(config),
                                                    std::move(storage_backend),
