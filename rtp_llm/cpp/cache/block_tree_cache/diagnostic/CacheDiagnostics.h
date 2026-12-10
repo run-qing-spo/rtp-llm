@@ -23,8 +23,8 @@ struct CacheDiagnosticSink {
 };
 
 void setCacheDiagnosticSink(const CacheDiagnosticSink& sink) noexcept;
-bool cacheLogEnabled(CacheLogLevel level);
-void cacheLog(CacheLogLevel level, const char* file, int line, const char* function, const char* format, ...);
+bool cacheLogEnabled(CacheLogLevel level) noexcept;
+void cacheLog(CacheLogLevel level, const char* file, int line, const char* function, const char* format, ...) noexcept;
 [[noreturn]] void cacheCheckFailed(const char* file, int line, const char* format, ...);
 
 inline int64_t cacheNowUs() {
@@ -40,9 +40,11 @@ inline int64_t cacheNowMs() {
 
 #define BTC_LOG(level, ...)                                                                                            \
     do {                                                                                                               \
-        if (::rtp_llm::cacheLogEnabled(::rtp_llm::CacheLogLevel::level)) {                                             \
-            ::rtp_llm::cacheLog(::rtp_llm::CacheLogLevel::level, __FILE__, __LINE__, __func__, __VA_ARGS__);           \
-        }                                                                                                              \
+        try {                                                                                                          \
+            if (::rtp_llm::cacheLogEnabled(::rtp_llm::CacheLogLevel::level)) {                                         \
+                ::rtp_llm::cacheLog(::rtp_llm::CacheLogLevel::level, __FILE__, __LINE__, __func__, __VA_ARGS__);       \
+            }                                                                                                          \
+        } catch (...) {}                                                                                               \
     } while (false)
 #define BTC_LOG_TRACE(...) BTC_LOG(Trace, __VA_ARGS__)
 #define BTC_LOG_DEBUG(...) BTC_LOG(Debug, __VA_ARGS__)

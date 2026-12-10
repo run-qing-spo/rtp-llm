@@ -5,6 +5,16 @@ cc_test = cc_test_wrapper
 
 test_copts = copts()
 
+cc_test(
+    name = "cache_diagnostics_test",
+    srcs = ["CacheDiagnosticsTest.cc"],
+    copts = test_copts,
+    deps = [
+        "//rtp_llm/cpp/cache/block_tree_cache:cache_diagnostics",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_import(
     name = "cuda13_torch_nvshmem",
     shared_library = "@pip_gpu_cuda13_torch_torch//:site-packages/torch/lib/libtorch_nvshmem.so",

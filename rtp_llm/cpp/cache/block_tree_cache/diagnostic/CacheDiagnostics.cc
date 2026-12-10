@@ -29,27 +29,39 @@ void setCacheDiagnosticSink(const CacheDiagnosticSink& sink) noexcept {
     current_sink.store(&sink, std::memory_order_release);
 }
 
-bool cacheLogEnabled(CacheLogLevel level) {
-    const auto* sink = current_sink.load(std::memory_order_acquire);
-    return sink ? sink->enabled(level) : level >= CacheLogLevel::Warning;
-}
-
-void cacheLog(CacheLogLevel level, const char* file, int line, const char* function, const char* format, ...) {
-    va_list args;
-    va_start(args, format);
-    const auto text = message(format, args);
-    va_end(args);
-    if (const auto* sink = current_sink.load(std::memory_order_acquire)) {
-        sink->write(level, file, line, function, text.c_str());
-    } else {
-        std::fprintf(stderr, "%s:%d %s: %s\n", file, line, function, text.c_str());
+bool cacheLogEnabled(CacheLogLevel level) noexcept {
+    try {
+        const auto* sink = current_sink.load(std::memory_order_acquire);
+        return sink ? sink->enabled(level) : level >= CacheLogLevel::Warning;
+    } catch (...) {
+        return false;
     }
 }
 
-[[noreturn]] void cacheCheckFailed(const char* file, int line, const char* format, ...) {
+void cacheLog(CacheLogLevel level, const char* file, int line, const char* function, const char* format, ...) noexcept {
     va_list args;
     va_start(args, format);
-    const auto text = message(format, args);
+    try {
+        const auto text = message(format, args);
+        if (const auto* sink = current_sink.load(std::memory_order_acquire)) {
+            sink->write(level, file, line, function, text.c_str());
+        } else {
+            std::fprintf(stderr, "%s:%d %s: %s\n", file, line, function, text.c_str());
+        }
+    } catch (...) {}
+    va_end(args);
+}
+
+[[noreturn]] void cacheCheckFailed(const char* file, int line, const char* format, ...) {
+    std::string text;
+    va_list args;
+    va_start(args, format);
+    try {
+        text = message(format, args);
+    } catch (...) {
+        va_end(args);
+        throw;
+    }
     va_end(args);
     if (const auto* sink = current_sink.load(std::memory_order_acquire)) {
         sink->fail(file, line, text.c_str());
