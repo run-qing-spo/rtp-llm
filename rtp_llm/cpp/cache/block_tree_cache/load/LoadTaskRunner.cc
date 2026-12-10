@@ -49,7 +49,7 @@ bool LoadTaskRunner::submit(std::shared_ptr<LoadTask> task) const {
                    BlockTreeTaskClass::LOAD,
                    [this, task, queue_wait]() {
                        queue_wait.finish(true);
-                       const auto complete = [task]() {
+                       const auto complete = [task]() noexcept {
                            for (const Tier tier : {Tier::HOST, Tier::DISK}) {
                                const auto& transfer =
                                    tier == Tier::HOST ? task->host_to_device_task : task->disk_to_device_task;
