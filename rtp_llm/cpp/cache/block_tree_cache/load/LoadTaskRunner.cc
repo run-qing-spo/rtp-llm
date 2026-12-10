@@ -2,6 +2,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/diagnostic/CacheDiagnostics.h"
 
 #include <exception>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -101,15 +102,14 @@ void LoadTaskRunner::run(std::shared_ptr<LoadTask> task, std::function<void()> c
             continue;
         }
         transfers->addBatch();
-        int64_t transfer_begin   = 0;
-        bool    transfer_started = false;
+        std::optional<int64_t> transfer_begin;
         auto complete = [task,
                          transfers,
                          &metrics_reporter = metrics_reporter_,
                          &group_sets       = group_sets_,
                          source_tier,
                          observe_wait =
-                             workflow.enabled](TransferResult result, int64_t transfer_begin, bool transfer_started) {
+                             workflow.enabled](TransferResult result, std::optional<int64_t> transfer_begin) {
             const auto& transfer = source_tier == Tier::HOST ? task->host_to_device_task : task->disk_to_device_task;
             auto        stage_context = CacheStageContext::forTransfer(metrics_reporter, transfer, "load");
             auto total = TransferStageTimer::scope(stage_context, "callback_total", "workflow_callback", result.ok());
@@ -126,26 +126,28 @@ void LoadTaskRunner::run(std::shared_ptr<LoadTask> task, std::function<void()> c
                         stage_context, source_tier == Tier::HOST ? "wait_disk2d" : "wait_h2d", "workflow_callback");
                 }
             }
-            try {
+            {
                 auto metrics =
                     TransferStageTimer::scope(stage_context, "metrics_report", "workflow_callback", result.ok());
-                if (transfer_started) {
-                    metrics_reporter.reportTransferFinished(TransferOperation::LOAD,
-                                                            source_tier,
-                                                            Tier::DEVICE,
-                                                            transfer.descriptors().size(),
-                                                            transfer_begin,
-                                                            result.ok(),
-                                                            result.ok() ? transfer.descriptors() : DescriptorView{},
-                                                            group_sets);
-                    metrics_reporter.maybeReportCopyError(source_tier, Tier::DEVICE, result);
+                if (transfer_begin) {
+                    try {
+                        metrics_reporter.reportTransferFinished(TransferOperation::LOAD,
+                                                                source_tier,
+                                                                Tier::DEVICE,
+                                                                transfer.descriptors().size(),
+                                                                *transfer_begin,
+                                                                result.ok(),
+                                                                result.ok() ? transfer.descriptors() : DescriptorView{},
+                                                                group_sets);
+                    } catch (...) {
+                        metrics.setSuccess(false);
+                    }
                 }
-            } catch (const std::exception& exception) {
-                total.setSuccess(false);
-                result.merge(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, exception.what()));
-            } catch (...) {
-                total.setSuccess(false);
-                result.merge(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "unknown load completion exception"));
+                try {
+                    metrics_reporter.maybeReportCopyError(source_tier, Tier::DEVICE, result);
+                } catch (...) {
+                    metrics.setSuccess(false);
+                }
             }
 
             {
@@ -158,21 +160,18 @@ void LoadTaskRunner::run(std::shared_ptr<LoadTask> task, std::function<void()> c
         try {
             auto stage_context = CacheStageContext::forTransfer(metrics_reporter_, transfer, "load");
             auto submit        = TransferStageTimer::scope(stage_context, "next_stage_submit", "workflow_callback");
-            transfer_begin =
-                metrics_reporter_.reportTransferStarted(TransferOperation::LOAD, source_tier, Tier::DEVICE);
-            transfer_started = true;
+            try {
+                transfer_begin =
+                    metrics_reporter_.reportTransferStarted(TransferOperation::LOAD, source_tier, Tier::DEVICE);
+            } catch (...) {}
             transfer_dispatcher_->runTransfer(
                 transfer,
-                [complete, transfer_begin](TransferResult result) {
-                    complete(std::move(result), transfer_begin, true);
-                },
+                [complete, transfer_begin](TransferResult result) { complete(std::move(result), transfer_begin); },
                 "load");
         } catch (const std::exception& exception) {
-            complete(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, exception.what()), transfer_begin, transfer_started);
+            complete(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, exception.what()), transfer_begin);
         } catch (...) {
-            complete(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "unknown load submission exception"),
-                     transfer_begin,
-                     transfer_started);
+            complete(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "unknown load submission exception"), transfer_begin);
         }
     }
     // Keep sources and targets protected until every submitted direction has drained,

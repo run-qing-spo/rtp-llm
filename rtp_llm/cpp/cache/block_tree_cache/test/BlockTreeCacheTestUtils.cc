@@ -503,7 +503,8 @@ std::unique_ptr<BlockTreeCache> makeBlockTreeCacheForTest(std::vector<GroupSetPt
                                                           std::shared_ptr<StorageBackend>            storage_backend,
                                                           std::shared_ptr<BroadcastManager>          broadcast_manager,
                                                           std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter,
-                                                          RecoveryTestOptions                        recovery) {
+                                                          RecoveryTestOptions                        recovery,
+                                                          std::shared_ptr<CacheObserver>             cache_observer) {
     group_sets = workLoopTestGroups(std::move(group_sets));
     // Fixtures bypass the factory; a full-capacity low watermark suppresses automatic eviction.
     for (auto* watermark : {&config.device_watermark, &config.host_watermark, &config.disk_watermark}) {
@@ -535,7 +536,10 @@ std::unique_ptr<BlockTreeCache> makeBlockTreeCacheForTest(std::vector<GroupSetPt
         };
     }
     auto cache_metrics_reporter = std::make_shared<BlockTreeCacheMetricsReporter>(std::move(metrics_reporter));
-    auto reclaimer              = std::make_shared<BlockTreeReclaimer>(cache_metrics_reporter);
+    if (!cache_observer) {
+        cache_observer = cache_metrics_reporter;
+    }
+    auto reclaimer = std::make_shared<BlockTreeReclaimer>(cache_observer);
     reclaimer->configure(recovery.rank,
                          recovery.interval_ms,
                          recovery.query_timeout_ms,
@@ -564,7 +568,7 @@ std::unique_ptr<BlockTreeCache> makeBlockTreeCacheForTest(std::vector<GroupSetPt
                                                   std::move(storage_backend),
                                                   std::move(transfer_dispatcher),
                                                   std::move(task_pool),
-                                                  std::move(cache_metrics_reporter),
+                                                  std::move(cache_observer),
                                                   reclaimer);
     if (cache->storageBackend()) {
         cache->storageBackend()->setReclaimer(reclaimer);
@@ -929,7 +933,8 @@ std::vector<TreeNode*> topologyPath(BlockTree& tree, const CacheKeysType& keys) 
 
 FullSWAEnvironment::FullSWAEnvironment(FullSWAEnvironmentOptions options): options_(std::move(options)) {}
 
-std::unique_ptr<FullSWAEnvironment> FullSWAEnvironment::create(const FullSWAEnvironmentOptions& options) {
+std::unique_ptr<FullSWAEnvironment> FullSWAEnvironment::create(const FullSWAEnvironmentOptions& options,
+                                                              std::shared_ptr<CacheObserver> cache_observer) {
     auto environment = std::unique_ptr<FullSWAEnvironment>(new FullSWAEnvironment(options));
 
     environment->device_pools = {
@@ -985,7 +990,8 @@ std::unique_ptr<FullSWAEnvironment> FullSWAEnvironment::create(const FullSWAEnvi
         std::make_shared<ScriptedPerRankBlockTransferEngine>(environment->groups, true, options.enable_disk);
 
     std::vector<GroupSetPtr> cache_groups = environment->groups;
-    environment->cache                    = makeBlockTreeCacheForTest(std::move(cache_groups), std::move(config));
+    environment->cache = makeBlockTreeCacheForTest(
+        std::move(cache_groups), std::move(config), nullptr, nullptr, nullptr, {}, std::move(cache_observer));
     if (environment->cache == nullptr) {
         ADD_FAILURE() << "failed to initialize BlockTreeCache test environment";
         return nullptr;

@@ -1065,6 +1065,159 @@ void unreferenceTargets(const RequestRefs& refs) {
     }
 }
 
+enum class LoadMetricFailure { START, FINISH, COPY_ERROR };
+
+class ThrowingLoadObserver final: public CacheObserver {
+public:
+    explicit ThrowingLoadObserver(LoadMetricFailure failure): failure_(failure) {}
+
+    int64_t reportTransferStarted(TransferOperation operation, Tier, Tier) override {
+        if (operation == TransferOperation::LOAD) {
+            failIf(LoadMetricFailure::START);
+        }
+        return 0;
+    }
+
+    void reportTransferFinished(TransferOperation operation,
+                                Tier,
+                                Tier,
+                                size_t,
+                                int64_t,
+                                bool,
+                                DescriptorView,
+                                const std::vector<GroupSetPtr>&) override {
+        if (operation == TransferOperation::LOAD) {
+            failIf(LoadMetricFailure::FINISH);
+        }
+    }
+
+    void maybeReportCopyError(Tier, Tier target_tier, const TransferResult& result) const override {
+        if (target_tier == Tier::DEVICE && !result.ok()) {
+            failIf(LoadMetricFailure::COPY_ERROR);
+        }
+    }
+
+    mutable std::atomic<size_t> injected_failures{0};
+
+private:
+    void failIf(LoadMetricFailure failure) const {
+        if (failure_ == failure) {
+            ++injected_failures;
+            throw std::runtime_error("injected load metric failure");
+        }
+    }
+
+    const LoadMetricFailure failure_;
+};
+
+TEST(BlockTreeLoaderTest, ThrowingTransferMetricsStillPublishLoadedBlocks) {
+    if (!cudaAvailable()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    for (const auto failure : {LoadMetricFailure::START, LoadMetricFailure::FINISH}) {
+        SCOPED_TRACE(static_cast<int>(failure));
+        auto observer = std::make_shared<ThrowingLoadObserver>(failure);
+        FullSWAEnvironmentOptions options;
+        options.path_length = 1;
+        options.enable_disk = false;
+        auto env            = FullSWAEnvironment::create(options, observer);
+        ASSERT_NE(env, nullptr);
+        env->insertRequestPath();
+        env->releaseRequestRefs();
+        env->evictAll(Tier::DEVICE);
+        ASSERT_TRUE(env->allResourcesAtTier(Tier::HOST));
+
+        auto match = env->cache->match(env->keys);
+        auto owner = match.async_context;
+        ASSERT_NE(owner, nullptr);
+        ASSERT_EQ(owner->loadDescs().size(), env->groups.size());
+        const auto refs = bindTargets(*env, owner);
+        block_tree_cache_detail::ScopeRollback release_targets([&] { unreferenceTargets(refs); });
+        ASSERT_TRUE(owner->commit());
+        owner->waitDone();
+        block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*env->cache);
+        EXPECT_EQ(observer->injected_failures.load(), 1u);
+        ASSERT_TRUE(owner->success());
+        EXPECT_EQ(owner->deviceReadyBlocks(), env->keys.size());
+        for (const auto& desc : owner->loadDescs()) {
+            const auto& resource = desc.node->group_set_resources[desc.group_set_id];
+            EXPECT_EQ(resource.transfer_state, GroupSetTransferState::IDLE);
+            EXPECT_EQ(resource.load_operation, nullptr);
+            EXPECT_EQ(resource.device_blocks, desc.target_blocks);
+            EXPECT_FALSE(resource.hasTier(Tier::HOST));
+            EXPECT_EQ(env->host_pools[desc.group_set_id]->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
+        }
+        for (const auto& [pool, block] : refs) {
+            EXPECT_EQ(pool->treeRefCount(block), 1u);
+            EXPECT_EQ(pool->refCount(block), 2u);
+            EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
+        }
+        env->expectPayloads();
+        auto device_hit = env->cache->match(env->keys);
+        EXPECT_EQ(device_hit.matched_device_blocks, env->keys.size());
+        env->releaseMatch(device_hit);
+        env->releaseMatch(match);
+        release_targets.run();
+        env->dropAll();
+        env->expectAllBlocksFree();
+    }
+}
+
+TEST(BlockTreeLoaderTest, ThrowingCopyErrorMetricStillInvalidatesCorruptSource) {
+    if (!cudaAvailable()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    auto observer = std::make_shared<ThrowingLoadObserver>(LoadMetricFailure::COPY_ERROR);
+    FullSWAEnvironmentOptions options;
+    options.path_length = 4;
+    options.enable_disk = false;
+    auto env            = FullSWAEnvironment::create(options, observer);
+    ASSERT_NE(env, nullptr);
+    env->insertRequestPath();
+    env->releaseRequestRefs();
+    env->evictAll(Tier::DEVICE);
+    ASSERT_TRUE(env->allResourcesAtTier(Tier::HOST));
+    const size_t corrupt_path_index = 2;
+    const auto   sources            = env->resourcesForPathNode(corrupt_path_index);
+    ASSERT_EQ(sources.size(), env->groups.size());
+    const auto corrupt_block = sources[1].host_block;
+
+    auto engine                                        = std::make_shared<DeferredLoadEngine>(env->groups);
+    env->cache->transfer_dispatcher_->per_rank_engine_ = engine;
+    auto match = env->cache->match(env->keys);
+    auto owner = match.async_context;
+    ASSERT_NE(owner, nullptr);
+    const auto refs = bindTargets(*env, owner);
+    block_tree_cache_detail::ScopeRollback release_targets([&] { unreferenceTargets(refs); });
+    block_tree_cache_detail::ScopeRollback drain([&] { engine->releaseAll(); });
+    ASSERT_TRUE(owner->commit());
+    ASSERT_TRUE(engine->waitForBatches(env->groups.size()));
+    engine->complete(0, env->groups.size(), 1, false, corrupt_path_index);
+    owner->waitDone();
+    block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*env->cache);
+
+    EXPECT_EQ(observer->injected_failures.load(), 1u);
+    EXPECT_FALSE(owner->success());
+    EXPECT_EQ(owner->deviceReadyBlocks(), 0u);
+    const auto resources = env->resourcesForPathNode(corrupt_path_index);
+    ASSERT_EQ(resources.size(), env->groups.size());
+    EXPECT_EQ(resources[0].host_block, sources[0].host_block);
+    EXPECT_FALSE(resources[1].hasTier(Tier::HOST));
+    EXPECT_FALSE(env->host_pools[1]->isAllocated(corrupt_block));
+    for (const auto& resource : resources) {
+        EXPECT_EQ(resource.transfer_state, GroupSetTransferState::IDLE);
+        EXPECT_FALSE(resource.hasTier(Tier::DEVICE));
+    }
+    for (const auto& [pool, block] : refs) {
+        EXPECT_EQ(pool->treeRefCount(block), 0u);
+        EXPECT_EQ(pool->refCount(block), 1u);
+    }
+    env->releaseMatch(match);
+    release_targets.run();
+    env->dropAll();
+    env->expectAllBlocksFree();
+}
+
 TEST(BlockTreeLoaderTest, PrefixValidatorExceptionLeavesReferencesAndTransferStateUnchanged) {
     if (!cudaAvailable()) {
         GTEST_SKIP() << "CUDA not available";

@@ -51,16 +51,17 @@ inline int64_t cacheNowMs() {
 #define BTC_LOG_ERROR(...) BTC_LOG(Error, __VA_ARGS__)
 #define BTC_INTERVAL_LOG_WARNING(seconds, ...)                                                                         \
     do {                                                                                                               \
-        static std::atomic<int64_t> next_log_us{0};                                                                    \
-        const auto                  now =                                                                              \
-            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()) \
-                .count();                                                                                              \
-        auto next = next_log_us.load(std::memory_order_relaxed);                                                       \
-        if (now >= next                                                                                                \
-            && next_log_us.compare_exchange_strong(                                                                    \
-                next, now + int64_t(seconds) * 1000000, std::memory_order_relaxed)) {                                  \
-            BTC_LOG_WARNING(__VA_ARGS__);                                                                              \
-        }                                                                                                              \
+        try {                                                                                                          \
+            static std::atomic<int64_t> next_log_us{0};                                                                \
+            const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();                                 \
+            const auto now     = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();              \
+            auto next = next_log_us.load(std::memory_order_relaxed);                                                   \
+            if (now >= next                                                                                            \
+                && next_log_us.compare_exchange_strong(                                                                \
+                    next, now + int64_t(seconds) * 1000000, std::memory_order_relaxed)) {                              \
+                BTC_LOG_WARNING(__VA_ARGS__);                                                                          \
+            }                                                                                                          \
+        } catch (...) {}                                                                                               \
     } while (false)
 #define BTC_CHECK_WITH_INFO(expr, ...)                                                                                 \
     do {                                                                                                               \

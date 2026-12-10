@@ -159,7 +159,8 @@ makeBlockTreeCacheForTest(std::vector<GroupSetPtr>                   group_sets,
                           std::shared_ptr<StorageBackend>            storage_backend   = nullptr,
                           std::shared_ptr<BroadcastManager>          broadcast_manager = nullptr,
                           std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter  = nullptr,
-                          RecoveryTestOptions                        recovery          = {});
+                          RecoveryTestOptions                        recovery          = {},
+                          std::shared_ptr<CacheObserver>             cache_observer    = nullptr);
 
 bool insertGroupSetResources(BlockTreeCache&                                   cache,
                              const CacheKeysType&                              cache_keys,
@@ -249,7 +250,8 @@ struct FullSWAEnvironmentOptions {
 
 class FullSWAEnvironment {
 public:
-    static std::unique_ptr<FullSWAEnvironment> create(const FullSWAEnvironmentOptions& options = {});
+    static std::unique_ptr<FullSWAEnvironment> create(const FullSWAEnvironmentOptions& options = {},
+                                                      std::shared_ptr<CacheObserver> cache_observer = nullptr);
 
     void insertRequestPath();
     void releaseRequestRefs();
