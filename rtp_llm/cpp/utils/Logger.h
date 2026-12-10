@@ -25,7 +25,7 @@
 #include <map>
 #include <pthread.h>
 #include <string>
-#include <string>
+#include <string_view>
 #include <unistd.h>
 #include <stdint.h>
 
@@ -82,34 +82,30 @@ public:
     static void refreshRuntimeIdentity(const std::string& ip);
 
     template<typename... Args>
-    void log(uint32_t          level,
-             const std::string file,
-             int               line,
-             const std::string func,
-             const std::string format,
-             const Args&... args) {
-        std::string fmt;
-        if (isTraceMode()) {
-            fmt = getTracePrefix() + format;
-        } else {
-            fmt = getPrefix(file, line, func) + format;
-        }
+    void log(uint32_t         level,
+             std::string_view file,
+             int              line,
+             std::string_view func,
+             std::string_view format,
+             const Args&... args) noexcept try {
+        auto fmt = isTraceMode() ? getTracePrefix() : getPrefix(file, line, func);
+        fmt.append(format);
         std::string logstr = rtp_llm::fmtstr(fmt, args...);
         logger_->log(level, "%s", logstr.c_str());
         tryFlush(level);
-    }
+    } catch (...) {}
 
     template<typename... Args>
-    void log_access(uint32_t level, const std::string format, const Args&... args) {
+    void log_access(uint32_t level, std::string_view format, const Args&... args) noexcept try {
         if (disable_access_log_) {
             return;
         }
-        std::string logstr = rtp_llm::fmtstr(format, args...);
+        std::string logstr = rtp_llm::fmtstr(std::string(format), args...);
         logger_->log(level, "%s", logstr.c_str());
         tryFlush(level);
-    }
+    } catch (...) {}
 
-    void log(std::exception const& ex, uint32_t level = alog::LOG_LEVEL_ERROR) {
+    void log(std::exception const& ex, uint32_t level = alog::LOG_LEVEL_ERROR) noexcept try {
         log(level,
             __FILE__,
             __LINE__,
@@ -117,7 +113,7 @@ public:
             "%s: %s",
             RTPException::demangle(typeid(ex).name()).c_str(),
             ex.what());
-    }
+    } catch (...) {}
 
     void setRank(int32_t rank) {
         rank_ = rank;
@@ -131,11 +127,11 @@ public:
         return base_log_level_ >= alog::LOG_LEVEL_TRACE1;
     }
 
-    void flush() {
+    void flush() noexcept try {
         fflush(stdout);
         fflush(stderr);
         logger_->flush();
-    }
+    } catch (...) {}
 
     bool isLevelEnabled(int32_t level) {
         return logger_->isLevelEnabled(level);
@@ -152,16 +148,17 @@ private:
 
     std::string runtimeIp() const;
 
-    inline const std::string getPrefix(const std::string& file, int line, const std::string& func) {
-        return "[RANK " + std::to_string(rank_) + "][" + runtimeIp() + "][" + file + ":" + std::to_string(line) + "][" + func
-               + "] ";
+    std::string getPrefix(std::string_view file, int line, std::string_view func) {
+        auto prefix = "[RANK " + std::to_string(rank_) + "][" + runtimeIp() + "][";
+        prefix.append(file).append(":").append(std::to_string(line)).append("][").append(func).append("] ");
+        return prefix;
     }
 
-    inline const std::string getTracePrefix() {
+    std::string getTracePrefix() {
         return "[RANK " + std::to_string(rank_) + "][" + runtimeIp() + "] ";
     }
 
-    inline const std::string getLevelName(const uint32_t level) {
+    const std::string& getLevelName(const uint32_t level) {
         return level_name_.at(level);
     }
 
@@ -184,31 +181,44 @@ private:
 
 }  // namespace rtp_llm
 
+#define RTP_LLM_LOG_GUARD(...)                                                                                         \
+    try {                                                                                                              \
+        __VA_ARGS__                                                                                                    \
+    } catch (...) {}
+
 #define RTP_LLM_INTERVAL_LOG(logInterval, level, format, args...)                                                      \
     do {                                                                                                               \
         static int64_t logTimestamp;                                                                                   \
-        int64_t        now = autil::TimeUtility::currentTimeInSeconds();                                               \
-        if (now - logTimestamp > logInterval) {                                                                        \
-            RTP_LLM_LOG(alog::LOG_LEVEL_##level, format, ##args);                                                      \
+        const int64_t  now        = autil::TimeUtility::currentTimeInSeconds();                                         \
+        bool           should_log = false;                                                                             \
+        RTP_LLM_LOG_GUARD(should_log = now - logTimestamp > (logInterval);)                                             \
+        if (should_log) {                                                                                              \
+            RTP_LLM_LOG(alog::LOG_LEVEL_##level, format, ##args);                                                       \
             logTimestamp = now;                                                                                        \
         }                                                                                                              \
     } while (0)
 
-#define RTP_LLM_LOG(level, ...)                                                                                        \
+#define RTP_LLM_LOG_TO(get_logger, level, ...)                                                                         \
     do {                                                                                                               \
-        auto& logger = rtp_llm::Logger::getEngineLogger();                                                             \
-        if (!logger.isLevelEnabled(level)) {                                                                           \
-            break;                                                                                                     \
-        }                                                                                                              \
-        logger.log(level, __FILE__, __LINE__, __PRETTY_FUNCTION__, __VA_ARGS__);                                       \
+        auto& logger = rtp_llm::Logger::get_logger();                                                                  \
+        RTP_LLM_LOG_GUARD(if (logger.isLevelEnabled(level)) {                                                           \
+            logger.log(level, __FILE__, __LINE__, __PRETTY_FUNCTION__, __VA_ARGS__);                                   \
+        })                                                                                                             \
     } while (0)
 
+#define RTP_LLM_LOG_EXCEPTION_TO(get_logger, ...)                                                                     \
+    do {                                                                                                               \
+        auto& log_target = rtp_llm::Logger::get_logger();                                                              \
+        RTP_LLM_LOG_GUARD(log_target.log(__VA_ARGS__);)                                                                 \
+    } while (0)
+
+#define RTP_LLM_LOG(level, ...) RTP_LLM_LOG_TO(getEngineLogger, level, __VA_ARGS__)
 #define RTP_LLM_LOG_TRACE(...) RTP_LLM_LOG(alog::LOG_LEVEL_TRACE1, __VA_ARGS__)
 #define RTP_LLM_LOG_DEBUG(...) RTP_LLM_LOG(alog::LOG_LEVEL_DEBUG, __VA_ARGS__)
 #define RTP_LLM_LOG_INFO(...) RTP_LLM_LOG(alog::LOG_LEVEL_INFO, __VA_ARGS__)
 #define RTP_LLM_LOG_WARNING(...) RTP_LLM_LOG(alog::LOG_LEVEL_WARN, __VA_ARGS__)
 #define RTP_LLM_LOG_ERROR(...) RTP_LLM_LOG(alog::LOG_LEVEL_ERROR, __VA_ARGS__)
-#define RTP_LLM_LOG_EXCEPTION(ex, ...) rtp_llm::Logger::getEngineLogger().log(ex, ##__VA_ARGS__)
+#define RTP_LLM_LOG_EXCEPTION(...) RTP_LLM_LOG_EXCEPTION_TO(getEngineLogger, __VA_ARGS__)
 
 #define RTP_LLM_INTERVAL_LOG_WARNING(seconds, ...)                                                                     \
     do {                                                                                                               \
@@ -228,10 +238,9 @@ private:
 #define RTP_LLM_ACCESS_LOG(level, ...)                                                                                 \
     do {                                                                                                               \
         auto& logger = rtp_llm::Logger::getAccessLogger();                                                             \
-        if (!logger.isLevelEnabled(level)) {                                                                           \
-            break;                                                                                                     \
-        }                                                                                                              \
-        logger.log_access(level, __VA_ARGS__);                                                                         \
+        RTP_LLM_LOG_GUARD(if (logger.isLevelEnabled(level)) {                                                           \
+            logger.log_access(level, __VA_ARGS__);                                                                     \
+        })                                                                                                             \
     } while (0)
 
 #define RTP_LLM_ACCESS_LOG_TRACE(...) RTP_LLM_ACCESS_LOG(alog::LOG_LEVEL_TRACE1, __VA_ARGS__)
@@ -239,17 +248,17 @@ private:
 #define RTP_LLM_ACCESS_LOG_INFO(...) RTP_LLM_ACCESS_LOG(alog::LOG_LEVEL_INFO, __VA_ARGS__)
 #define RTP_LLM_ACCESS_LOG_WARNING(...) RTP_LLM_ACCESS_LOG(alog::LOG_LEVEL_WARN, __VA_ARGS__)
 #define RTP_LLM_ACCESS_LOG_ERROR(...) RTP_LLM_ACCESS_LOG(alog::LOG_LEVEL_ERROR, __VA_ARGS__)
-#define RTP_LLM_ACCESS_LOG_EXCEPTION(ex, ...) rtp_llm::Logger::getAccessLogger().log(ex, ##__VA_ARGS__)
+#define RTP_LLM_ACCESS_LOG_EXCEPTION(...) RTP_LLM_LOG_EXCEPTION_TO(getAccessLogger, __VA_ARGS__)
 
 // message is a serialized JSON object, not a printf format string.
 // Preserve the complete message without alog.max_msg_len truncation.
 #define RTP_LLM_BATCH_SCHEDULE_LOG(level, message)                                                                     \
     do {                                                                                                               \
-        auto*      batch_logger = rtp_llm::Logger::getBatchScheduleLogger();                                           \
-        const auto batch_level  = (level);                                                                             \
-        if (batch_logger->isLevelEnabled(batch_level)) {                                                               \
-            batch_logger->logBinaryMessage(batch_level, message);                                                      \
-        }                                                                                                              \
+        auto* batch_logger = rtp_llm::Logger::getBatchScheduleLogger();                                                \
+        RTP_LLM_LOG_GUARD(const auto batch_level = (level);                                                            \
+                          if (batch_logger->isLevelEnabled(batch_level)) {                                             \
+                              batch_logger->logBinaryMessage(batch_level, message);                                   \
+                          })                                                                                           \
     } while (0)
 
 #define RTP_LLM_BATCH_SCHEDULE_LOG_INFO(message) RTP_LLM_BATCH_SCHEDULE_LOG(alog::LOG_LEVEL_INFO, message)
@@ -257,27 +266,20 @@ private:
 #define RTP_LLM_QUERY_ACCESS_LOG(level, ...)                                                                           \
     do {                                                                                                               \
         auto& logger = rtp_llm::Logger::getQueryAccessLogger();                                                        \
-        logger.log(level, __FILE__, __LINE__, __PRETTY_FUNCTION__, __VA_ARGS__);                                       \
+        RTP_LLM_LOG_GUARD(logger.log(level, __FILE__, __LINE__, __PRETTY_FUNCTION__, __VA_ARGS__);)                     \
     } while (0)
 #define RTP_LLM_QUERY_ACCESS_LOG_TRACE(...) RTP_LLM_QUERY_ACCESS_LOG(alog::LOG_LEVEL_TRACE1, __VA_ARGS__)
 #define RTP_LLM_QUERY_ACCESS_LOG_DEBUG(...) RTP_LLM_QUERY_ACCESS_LOG(alog::LOG_LEVEL_DEBUG, __VA_ARGS__)
 #define RTP_LLM_QUERY_ACCESS_LOG_INFO(...) RTP_LLM_QUERY_ACCESS_LOG(alog::LOG_LEVEL_INFO, __VA_ARGS__)
 #define RTP_LLM_QUERY_ACCESS_LOG_WARNING(...) RTP_LLM_QUERY_ACCESS_LOG(alog::LOG_LEVEL_WARN, __VA_ARGS__)
 #define RTP_LLM_QUERY_ACCESS_LOG_ERROR(...) RTP_LLM_QUERY_ACCESS_LOG(alog::LOG_LEVEL_ERROR, __VA_ARGS__)
-#define RTP_LLM_QUERY_ACCESS_LOG_EXCEPTION(ex, ...) rtp_llm::Logger::getQueryAccessLogger().log(ex, ##__VA_ARGS__)
+#define RTP_LLM_QUERY_ACCESS_LOG_EXCEPTION(...) RTP_LLM_LOG_EXCEPTION_TO(getQueryAccessLogger, __VA_ARGS__)
 
-#define RTP_LLM_STACKTRACE_LOG(level, ...)                                                                             \
-    do {                                                                                                               \
-        auto& logger = rtp_llm::Logger::getStackTraceLogger();                                                         \
-        if (!logger.isLevelEnabled(level)) {                                                                           \
-            break;                                                                                                     \
-        }                                                                                                              \
-        logger.log(level, __FILE__, __LINE__, __PRETTY_FUNCTION__, __VA_ARGS__);                                       \
-    } while (0)
+#define RTP_LLM_STACKTRACE_LOG(level, ...) RTP_LLM_LOG_TO(getStackTraceLogger, level, __VA_ARGS__)
 
 #define RTP_LLM_STACKTRACE_LOG_TRACE(...) RTP_LLM_STACKTRACE_LOG(alog::LOG_LEVEL_TRACE1, __VA_ARGS__)
 #define RTP_LLM_STACKTRACE_LOG_DEBUG(...) RTP_LLM_STACKTRACE_LOG(alog::LOG_LEVEL_DEBUG, __VA_ARGS__)
 #define RTP_LLM_STACKTRACE_LOG_INFO(...) RTP_LLM_STACKTRACE_LOG(alog::LOG_LEVEL_INFO, __VA_ARGS__)
 #define RTP_LLM_STACKTRACE_LOG_WARNING(...) RTP_LLM_STACKTRACE_LOG(alog::LOG_LEVEL_WARN, __VA_ARGS__)
 #define RTP_LLM_STACKTRACE_LOG_ERROR(...) RTP_LLM_STACKTRACE_LOG(alog::LOG_LEVEL_ERROR, __VA_ARGS__)
-#define RTP_LLM_STACKTRACE_LOG_EXCEPTION(ex, ...) rtp_llm::Logger::getStackTraceLogger().log(ex, ##__VA_ARGS__)
+#define RTP_LLM_STACKTRACE_LOG_EXCEPTION(...) RTP_LLM_LOG_EXCEPTION_TO(getStackTraceLogger, __VA_ARGS__)
