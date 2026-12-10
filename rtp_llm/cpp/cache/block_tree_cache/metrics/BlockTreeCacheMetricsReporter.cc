@@ -11,6 +11,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/BlockTreeEvictor.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
+#include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 
 namespace rtp_llm {
@@ -498,22 +499,29 @@ void BlockTreeCacheMetricsReporter::reportQueueBacklog(const BlockTreeQueueSizes
 
 void BlockTreeCacheMetricsReporter::maybeReportCopyError(Tier                  source_tier,
                                                          Tier                  target_tier,
-                                                         const TransferResult& result) const {
+                                                         const TransferResult& result) const noexcept {
     if (!metrics_reporter_ || result.ok()) {
         return;
     }
-    RtpLLMCacheCopyErrorMetricsCollector collector;
-    collector.error_type     = cacheCopyErrorName(result.copy_error);
-    collector.copy_direction = source_tier == Tier::DEVICE ? "FROM_GPU" :
-                               target_tier == Tier::DEVICE ? "TO_GPU" :
-                               target_tier == Tier::DISK   ? "TO_DISK" :
-                                                             "FROM_DISK";
-    metrics_reporter_->report<RtpLLMCacheTransferMetrics, RtpLLMCacheCopyErrorMetricsCollector>(nullptr, &collector);
+    try {
+        RtpLLMCacheCopyErrorMetricsCollector collector;
+        collector.error_type     = cacheCopyErrorName(result.copy_error);
+        collector.copy_direction = source_tier == Tier::DEVICE ? "FROM_GPU" :
+                                   target_tier == Tier::DEVICE ? "TO_GPU" :
+                                   target_tier == Tier::DISK   ? "TO_DISK" :
+                                                                 "FROM_DISK";
+        metrics_reporter_->report<RtpLLMCacheTransferMetrics, RtpLLMCacheCopyErrorMetricsCollector>(nullptr, &collector);
+    } catch (...) {
+        RTP_LLM_INTERVAL_LOG_WARNING(5,
+                                     "failed to report cache transfer metrics, stage=copy_error, source=%s, target=%s",
+                                     tierName(source_tier),
+                                     tierName(target_tier));
+    }
 }
 
 int64_t BlockTreeCacheMetricsReporter::reportTransferStarted(TransferOperation      operation,
                                                              Tier                   source_tier,
-                                                             Tier                   target_tier) {
+                                                             Tier                   target_tier) noexcept {
     if (metrics_reporter_ == nullptr) {
         return 0;
     }
@@ -526,18 +534,19 @@ int64_t BlockTreeCacheMetricsReporter::reportTransferStarted(TransferOperation  
     const size_t  direction       = static_cast<size_t>(direction_index);
     const int64_t in_flight       = transfer_in_flight_[operation_index][direction].fetch_add(1) + 1;
 
-    RtpLLMCacheTransferMetricsCollector collector;
-    collector.operation          = transferOperationName(operation);
-    collector.source_tier        = tierName(source_tier);
-    collector.target_tier        = tierName(target_tier);
-    collector.in_flight          = in_flight;
-    collector.transfer_completed = false;
-
     try {
+        RtpLLMCacheTransferMetricsCollector collector;
+        collector.operation          = transferOperationName(operation);
+        collector.source_tier        = tierName(source_tier);
+        collector.target_tier        = tierName(target_tier);
+        collector.in_flight          = in_flight;
+        collector.transfer_completed = false;
         metrics_reporter_->report<RtpLLMCacheTransferMetrics, RtpLLMCacheTransferMetricsCollector>(nullptr, &collector);
     } catch (...) {
-        transfer_in_flight_[operation_index][direction].fetch_sub(1);
-        throw;
+        RTP_LLM_INTERVAL_LOG_WARNING(5,
+                                     "failed to report cache transfer metrics, stage=start, source=%s, target=%s",
+                                     tierName(source_tier),
+                                     tierName(target_tier));
     }
     return begin_time_us;
 }
@@ -549,7 +558,7 @@ void BlockTreeCacheMetricsReporter::reportTransferFinished(TransferOperation    
                                                            int64_t                         begin_time_us,
                                                            bool                            success,
                                                            DescriptorView                  successful_descriptors,
-                                                           const std::vector<GroupSetPtr>& group_sets) {
+                                                           const std::vector<GroupSetPtr>& group_sets) noexcept {
     if (metrics_reporter_ == nullptr) {
         return;
     }
@@ -560,26 +569,33 @@ void BlockTreeCacheMetricsReporter::reportTransferFinished(TransferOperation    
     const size_t  operation_index = transferOperationIndex(operation);
     const int64_t in_flight =
         transfer_in_flight_[operation_index][static_cast<size_t>(direction_index)].fetch_sub(1) - 1;
-    BlockTreeTransferBytes transfer_bytes;
-    accumulateTransferBytes(successful_descriptors, group_sets, transfer_bytes);
+    try {
+        BlockTreeTransferBytes transfer_bytes;
+        accumulateTransferBytes(successful_descriptors, group_sets, transfer_bytes);
 
-    RtpLLMCacheTransferMetricsCollector collector;
-    collector.operation                = transferOperationName(operation);
-    collector.source_tier              = tierName(source_tier);
-    collector.target_tier              = tierName(target_tier);
-    collector.descriptors_per_transfer = static_cast<int64_t>(descriptors_per_transfer);
-    collector.latency_us               = currentTimeUs() - begin_time_us;
-    collector.in_flight                = in_flight;
-    collector.success                  = success;
-    collector.transfer_bytes.reserve(transfer_bytes.size());
-    for (const auto& transfer_bytes_entry : transfer_bytes) {
-        RtpLLMCacheTransferMetricsCollector::TransferBytesEntry entry;
-        entry.pool_name      = transfer_bytes_entry.first.pool_name;
-        entry.group_type     = metricCacheGroupTypeName(transfer_bytes_entry.first.group_type);
-        entry.transfer_bytes = static_cast<int64_t>(transfer_bytes_entry.second);
-        collector.transfer_bytes.push_back(std::move(entry));
+        RtpLLMCacheTransferMetricsCollector collector;
+        collector.operation                = transferOperationName(operation);
+        collector.source_tier              = tierName(source_tier);
+        collector.target_tier              = tierName(target_tier);
+        collector.descriptors_per_transfer = static_cast<int64_t>(descriptors_per_transfer);
+        collector.latency_us               = currentTimeUs() - begin_time_us;
+        collector.in_flight                = in_flight;
+        collector.success                  = success;
+        collector.transfer_bytes.reserve(transfer_bytes.size());
+        for (const auto& transfer_bytes_entry : transfer_bytes) {
+            RtpLLMCacheTransferMetricsCollector::TransferBytesEntry entry;
+            entry.pool_name      = transfer_bytes_entry.first.pool_name;
+            entry.group_type     = metricCacheGroupTypeName(transfer_bytes_entry.first.group_type);
+            entry.transfer_bytes = static_cast<int64_t>(transfer_bytes_entry.second);
+            collector.transfer_bytes.push_back(std::move(entry));
+        }
+        metrics_reporter_->report<RtpLLMCacheTransferMetrics, RtpLLMCacheTransferMetricsCollector>(nullptr, &collector);
+    } catch (...) {
+        RTP_LLM_INTERVAL_LOG_WARNING(5,
+                                     "failed to report cache transfer metrics, stage=finish, source=%s, target=%s",
+                                     tierName(source_tier),
+                                     tierName(target_tier));
     }
-    metrics_reporter_->report<RtpLLMCacheTransferMetrics, RtpLLMCacheTransferMetricsCollector>(nullptr, &collector);
 }
 
 void BlockTreeCacheMetricsReporter::accumulateTransferBytes(const TransferDescriptor& desc,

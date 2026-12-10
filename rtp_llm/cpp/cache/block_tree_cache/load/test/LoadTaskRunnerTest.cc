@@ -32,6 +32,7 @@ namespace rtp_llm {
 namespace {
 
 using block_transfer_engine_test::bufferSafeResult;
+using block_tree_cache_test::injectThrowingMetricForTest;
 
 kmonitor::MetricsTags stageTags(const char* stage, const char* source, bool success) {
     kmonitor::MetricsTags tags("operation", "load");
@@ -644,7 +645,44 @@ TEST(LoadTaskRunnerTest, SimultaneousCompletionsReportExactlyOneDirectionalWait)
                      1);
 }
 
-TEST(LoadTaskRunnerTest, ConcurrentFailuresPreserveUnknownCompletionAndCorruption) {
+TEST(LoadTaskRunnerTest, SuccessfulCopySurvivesInFlightMetricFailures) {
+    block_tree_cache_test::ScopedServingMetrics serving_metrics;
+    const std::vector<GroupSetPtr> group_sets{makeTaskRunnerTestGroupSet()};
+    auto engine = std::make_shared<PendingPerRankEngine>();
+    BlockTransferDispatcher dispatcher(engine, std::make_shared<BlockTreeReclaimer>());
+    auto raw = std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{});
+    auto* metrics = raw->getMetricsGroup<RtpLLMCacheTransferMetrics>();
+    ASSERT_NE(metrics, nullptr);
+    ASSERT_NE(metrics->transfer_in_flight_metric, nullptr);
+    const auto failures = injectThrowingMetricForTest(*metrics->transfer_in_flight_metric);
+    BlockTreeCacheMetricsReporter reporter(raw, false);
+    BlockTreeTaskPool pool(1, 8, "LoadTaskRunnerTest");
+    LoadTaskRunner runner(group_sets, &dispatcher, pool, reporter);
+    auto task = makeLoadTask({TransferDescriptor::hostToDevice(0, 1, {1})});
+    size_t completions = 0;
+    block_tree_cache_detail::ScopeRollback drain([&] { engine->completeAll(); });
+    const auto direction = BlockTreeCacheMetricsReporter::transferDirectionIndex(Tier::HOST, Tier::DEVICE);
+    const auto& in_flight = reporter.transfer_in_flight_[static_cast<size_t>(TransferOperation::LOAD)][direction];
+
+    runner.run(task, [&] { ++completions; });
+    ASSERT_EQ(engine->contextCount(), 1u);
+    EXPECT_EQ(failures->load(), 1u);
+    EXPECT_EQ(in_flight.load(), 1);
+    EXPECT_EQ(completions, 0u);
+
+    engine->completeAll();
+
+    EXPECT_EQ(failures->load(), 2u);
+    EXPECT_EQ(in_flight.load(), 0);
+    EXPECT_EQ(completions, 1u);
+    EXPECT_TRUE(task->host_result.ok());
+    EXPECT_TRUE(task->host_result.buffer_safe);
+    EXPECT_EQ(task->host_result.copy_error, CacheCopyError::NONE);
+    EXPECT_EQ(task->host_result.block_errors, std::vector<CacheCopyError>{CacheCopyError::NONE});
+}
+
+TEST(LoadTaskRunnerTest, ConcurrentFailuresPreserveUnknownCompletionAndCorruptionWhenMetricsThrow) {
+    block_tree_cache_test::ScopedServingMetrics serving_metrics;
     for (bool host_unknown : {false, true}) {
         for (bool host_first : {false, true}) {
             const std::vector<GroupSetPtr> group_sets{makeTaskRunnerTestGroupSet(0, false, 2)};
@@ -655,13 +693,22 @@ TEST(LoadTaskRunnerTest, ConcurrentFailuresPreserveUnknownCompletionAndCorruptio
             ASSERT_NE(host_target, NULL_BLOCK_IDX);
             ASSERT_NE(disk_target, NULL_BLOCK_IDX);
 
-            auto                          engine = std::make_shared<PendingPerRankEngine>(group_sets);
-            BlockTransferDispatcher       dispatcher(engine, std::make_shared<BlockTreeReclaimer>());
-            BlockTreeCacheMetricsReporter metrics_reporter{nullptr};
-            BlockTreeTaskPool             pool(1, 8, "LoadTaskRunnerTest");
-            LoadTaskRunner                runner(group_sets, &dispatcher, pool, metrics_reporter);
-            auto                          task = makeLoadTask({TransferDescriptor::hostToDevice(0, 1, {host_target}),
-                                                               TransferDescriptor::diskToDevice(0, 2, {disk_target})});
+            auto engine = std::make_shared<PendingPerRankEngine>(group_sets);
+            BlockTransferDispatcher dispatcher(engine, std::make_shared<BlockTreeReclaimer>());
+            auto raw = std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{});
+            auto* metrics = raw->getMetricsGroup<RtpLLMCacheTransferMetrics>();
+            ASSERT_NE(metrics, nullptr);
+            ASSERT_NE(metrics->transfer_qps_metric, nullptr);
+            ASSERT_NE(metrics->host_cache_copy_error_qps_metric, nullptr);
+            const auto failures = {injectThrowingMetricForTest(*metrics->transfer_qps_metric),
+                                   injectThrowingMetricForTest(*metrics->transfer_qps_metric),
+                                   injectThrowingMetricForTest(*metrics->host_cache_copy_error_qps_metric),
+                                   injectThrowingMetricForTest(*metrics->host_cache_copy_error_qps_metric)};
+            BlockTreeCacheMetricsReporter metrics_reporter(raw, false);
+            BlockTreeTaskPool pool(1, 8, "LoadTaskRunnerTest");
+            LoadTaskRunner runner(group_sets, &dispatcher, pool, metrics_reporter);
+            auto task = makeLoadTask({TransferDescriptor::hostToDevice(0, 1, {host_target}),
+                                      TransferDescriptor::diskToDevice(0, 2, {disk_target})});
             size_t                        completions = 0;
             block_tree_cache_detail::ScopeRollback drain([&] { engine->completeAll(); });
             runner.run(task, [&]() { ++completions; });
@@ -679,17 +726,21 @@ TEST(LoadTaskRunnerTest, ConcurrentFailuresPreserveUnknownCompletionAndCorruptio
             EXPECT_EQ(completions, 0u);
             finish(host_first ? 1 : 0);
             ASSERT_EQ(completions, 1u);
-            EXPECT_EQ((host_unknown ? task->host_result : task->disk_result).status.code(),
-                      ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
-            EXPECT_EQ((host_unknown ? task->disk_result : task->host_result).status.code(),
-                      ErrorCode::EXECUTION_EXCEPTION);
-            EXPECT_NE((host_unknown ? task->disk_result : task->host_result).status.ToString().find("CRC mismatch"),
-                      std::string::npos);
-            EXPECT_NE(
-                (host_unknown ? task->host_result : task->disk_result).status.ToString().find("completion unknown"),
-                std::string::npos);
-            EXPECT_EQ((host_unknown ? task->disk_result : task->host_result).blockError(0),
-                      CacheCopyError::CRC_MISMATCH);
+            for (const auto& failure : failures) {
+                EXPECT_EQ(failure->load(), 1u);
+            }
+            const auto& unknown = host_unknown ? task->host_result : task->disk_result;
+            const auto& corrupt = host_unknown ? task->disk_result : task->host_result;
+            EXPECT_EQ(unknown.status.code(), ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
+            EXPECT_EQ(corrupt.status.code(), ErrorCode::EXECUTION_EXCEPTION);
+            EXPECT_EQ(unknown.status.ToString(), "completion unknown");
+            EXPECT_EQ(corrupt.status.ToString(), "CRC mismatch");
+            EXPECT_EQ(unknown.copy_error, CacheCopyError::RPC_FAILED);
+            EXPECT_EQ(corrupt.copy_error, CacheCopyError::CRC_MISMATCH);
+            EXPECT_FALSE(unknown.buffer_safe);
+            EXPECT_TRUE(corrupt.buffer_safe);
+            EXPECT_EQ(unknown.block_errors, std::vector<CacheCopyError>{CacheCopyError::RPC_FAILED});
+            EXPECT_EQ(corrupt.block_errors, std::vector<CacheCopyError>{CacheCopyError::CRC_MISMATCH});
             EXPECT_TRUE(device_pool->isFrozen(host_unknown ? host_target : disk_target));
             EXPECT_FALSE(device_pool->isFrozen(host_unknown ? disk_target : host_target));
         }

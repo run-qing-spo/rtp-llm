@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferBatchAsyncContext.h"
@@ -24,6 +25,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/LinearGroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/SWAGroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
+#include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 
 namespace rtp_llm {
 namespace {
@@ -1059,6 +1061,122 @@ void unreferenceTargets(const RequestRefs& refs) {
     for (const auto& [pool, block] : refs) {
         pool->decRef(block);
     }
+}
+
+TEST(BlockTreeLoaderTest, ThrowingTransferMetricsStillPublishLoadedBlocks) {
+    if (!cudaAvailable()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    block_tree_cache_test::ScopedServingMetrics serving_metrics;
+    for (const bool fail_start : {true, false}) {
+        SCOPED_TRACE(fail_start);
+        auto metrics = std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{});
+        FullSWAEnvironmentOptions options;
+        options.path_length = 1;
+        options.enable_disk = false;
+        auto env            = FullSWAEnvironment::create(options, metrics);
+        ASSERT_NE(env, nullptr);
+        env->insertRequestPath();
+        env->releaseRequestRefs();
+        env->evictAll(Tier::DEVICE);
+        ASSERT_TRUE(env->allResourcesAtTier(Tier::HOST));
+        auto* group = metrics->getMetricsGroup<RtpLLMCacheTransferMetrics>();
+        const auto failures = fail_start
+                                  ? block_tree_cache_test::injectThrowingMetricForTest(*group->transfer_in_flight_metric, 1.0)
+                                  : block_tree_cache_test::injectThrowingMetricForTest(*group->transfer_qps_metric);
+
+        auto match = env->cache->match(env->keys);
+        auto owner = match.async_context;
+        ASSERT_NE(owner, nullptr);
+        ASSERT_EQ(owner->loadDescs().size(), env->groups.size());
+        const auto refs = bindTargets(*env, owner);
+        block_tree_cache_detail::ScopeRollback release_targets([&] { unreferenceTargets(refs); });
+        ASSERT_TRUE(owner->commit());
+        owner->waitDone();
+        block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*env->cache);
+        EXPECT_EQ(failures->load(), 1u);
+        ASSERT_TRUE(owner->success());
+        EXPECT_EQ(owner->deviceReadyBlocks(), env->keys.size());
+        for (const auto& desc : owner->loadDescs()) {
+            const auto& resource = desc.node->group_set_resources[desc.group_set_id];
+            EXPECT_EQ(resource.transfer_state, GroupSetTransferState::IDLE);
+            EXPECT_EQ(resource.load_operation, nullptr);
+            EXPECT_EQ(resource.device_blocks, desc.target_blocks);
+            EXPECT_FALSE(resource.hasTier(Tier::HOST));
+            EXPECT_EQ(env->host_pools[desc.group_set_id]->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
+        }
+        for (const auto& [pool, block] : refs) {
+            EXPECT_EQ(pool->treeRefCount(block), 1u);
+            EXPECT_EQ(pool->refCount(block), 2u);
+            EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::LOAD), 0u);
+        }
+        env->expectPayloads();
+        auto device_hit = env->cache->match(env->keys);
+        EXPECT_EQ(device_hit.matched_device_blocks, env->keys.size());
+        env->releaseMatch(device_hit);
+        env->releaseMatch(match);
+        release_targets.run();
+        env->dropAll();
+        env->expectAllBlocksFree();
+    }
+}
+
+TEST(BlockTreeLoaderTest, ThrowingCopyErrorMetricStillInvalidatesCorruptSource) {
+    if (!cudaAvailable()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    block_tree_cache_test::ScopedServingMetrics serving_metrics;
+    auto metrics = std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{});
+    FullSWAEnvironmentOptions options;
+    options.path_length = 4;
+    options.enable_disk = false;
+    auto env            = FullSWAEnvironment::create(options, metrics);
+    ASSERT_NE(env, nullptr);
+    env->insertRequestPath();
+    env->releaseRequestRefs();
+    env->evictAll(Tier::DEVICE);
+    ASSERT_TRUE(env->allResourcesAtTier(Tier::HOST));
+    const size_t corrupt_path_index = 2;
+    const auto   sources            = env->resourcesForPathNode(corrupt_path_index);
+    ASSERT_EQ(sources.size(), env->groups.size());
+    const auto corrupt_block = sources[1].host_block;
+    auto* group = metrics->getMetricsGroup<RtpLLMCacheTransferMetrics>();
+    const auto failures = block_tree_cache_test::injectThrowingMetricForTest(*group->host_cache_copy_error_qps_metric);
+
+    auto engine                                        = std::make_shared<DeferredLoadEngine>(env->groups);
+    env->cache->transfer_dispatcher_->per_rank_engine_ = engine;
+    auto match = env->cache->match(env->keys);
+    auto owner = match.async_context;
+    ASSERT_NE(owner, nullptr);
+    const auto refs = bindTargets(*env, owner);
+    block_tree_cache_detail::ScopeRollback release_targets([&] { unreferenceTargets(refs); });
+    block_tree_cache_detail::ScopeRollback drain([&] { engine->releaseAll(); });
+    ASSERT_TRUE(owner->commit());
+    ASSERT_TRUE(engine->waitForBatches(env->groups.size()));
+    engine->complete(0, env->groups.size(), 1, false, corrupt_path_index);
+    owner->waitDone();
+    block_tree_cache_test::BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*env->cache);
+
+    EXPECT_EQ(failures->load(), 1u);
+    EXPECT_FALSE(owner->success());
+    EXPECT_EQ(owner->deviceReadyBlocks(), 0u);
+    const auto resources = env->resourcesForPathNode(corrupt_path_index);
+    ASSERT_EQ(resources.size(), env->groups.size());
+    EXPECT_EQ(resources[0].host_block, sources[0].host_block);
+    EXPECT_FALSE(resources[1].hasTier(Tier::HOST));
+    EXPECT_FALSE(env->host_pools[1]->isAllocated(corrupt_block));
+    for (const auto& resource : resources) {
+        EXPECT_EQ(resource.transfer_state, GroupSetTransferState::IDLE);
+        EXPECT_FALSE(resource.hasTier(Tier::DEVICE));
+    }
+    for (const auto& [pool, block] : refs) {
+        EXPECT_EQ(pool->treeRefCount(block), 0u);
+        EXPECT_EQ(pool->refCount(block), 1u);
+    }
+    env->releaseMatch(match);
+    release_targets.run();
+    env->dropAll();
+    env->expectAllBlocksFree();
 }
 
 TEST(BlockTreeLoaderTest, FullWatermarkBatchRetainsExactlyTheRematchedPrefix) {

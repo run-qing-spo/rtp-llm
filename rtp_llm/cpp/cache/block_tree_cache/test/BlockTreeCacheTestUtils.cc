@@ -12,6 +12,9 @@
 
 #include <gtest/gtest.h>
 
+#include "kmonitor/client/core/MetricsData.h"
+#include "kmonitor/client/core/MutableMetric.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -28,6 +31,38 @@
 namespace rtp_llm::block_tree_cache_test {
 
 using block_transfer_engine_test::bufferSafeResult;
+
+std::shared_ptr<std::atomic<size_t>> injectThrowingMetricForTest(kmonitor::MutableMetric& metric,
+                                                                 std::optional<double> failure_value) {
+    class ThrowingMetric final: public kmonitor::Metric {
+    public:
+        ThrowingMetric(const std::string& name,
+                       std::shared_ptr<std::atomic<size_t>> failures,
+                       std::optional<double> failure_value):
+            Metric(name), failures_(std::move(failures)), failure_value_(failure_value) {}
+
+    private:
+        void doUpdate(double value) override {
+            if (!failure_value_ || value == *failure_value_) {
+                failures_->fetch_add(1);
+                throw std::runtime_error("injected cache metric failure");
+            }
+        }
+
+        void doSnapshot(kmonitor::MetricsRecord*, int64_t) override {}
+
+        const std::shared_ptr<std::atomic<size_t>> failures_;
+        const std::optional<double> failure_value_;
+    };
+
+    auto& data            = *metric.metric_data_;
+    auto  failures        = std::make_shared<std::atomic<size_t>>(0);
+    auto  throwing_metric = std::make_unique<ThrowingMetric>(data.metric_name_, failures, failure_value);
+    autil::ScopedWriteLock lock(data.metric_rwlock_);
+    data.metric_pool_.push(throwing_metric.get());
+    throwing_metric.release();
+    return failures;
+}
 
 void CallbackBarrier::enterAndWait() {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -968,7 +1003,8 @@ std::vector<TreeNode*> topologyPath(BlockTree& tree, const CacheKeysType& keys) 
 
 FullSWAEnvironment::FullSWAEnvironment(FullSWAEnvironmentOptions options): options_(std::move(options)) {}
 
-std::unique_ptr<FullSWAEnvironment> FullSWAEnvironment::create(const FullSWAEnvironmentOptions& options) {
+std::unique_ptr<FullSWAEnvironment> FullSWAEnvironment::create(const FullSWAEnvironmentOptions& options,
+                                                              std::shared_ptr<kmonitor::MetricsReporter> metrics) {
     auto environment = std::unique_ptr<FullSWAEnvironment>(new FullSWAEnvironment(options));
 
     environment->device_pools = {
@@ -1024,7 +1060,8 @@ std::unique_ptr<FullSWAEnvironment> FullSWAEnvironment::create(const FullSWAEnvi
         std::make_shared<ScriptedPerRankBlockTransferEngine>(environment->groups, true, options.enable_disk);
 
     std::vector<GroupSetPtr> cache_groups = environment->groups;
-    environment->cache                    = makeBlockTreeCacheForTest(std::move(cache_groups), std::move(config));
+    environment->cache =
+        makeBlockTreeCacheForTest(std::move(cache_groups), std::move(config), nullptr, nullptr, std::move(metrics));
     if (environment->cache == nullptr) {
         ADD_FAILURE() << "failed to initialize BlockTreeCache test environment";
         return nullptr;

@@ -24,6 +24,10 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/DiskBlockPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/HostBlockPool.h"
 
+namespace kmonitor {
+class MutableMetric;
+}
+
 namespace rtp_llm {
 class BroadcastManager;
 class LoadOperation;
@@ -44,6 +48,9 @@ public:
     ScopedServingMetrics(const ScopedServingMetrics&)            = delete;
     ScopedServingMetrics& operator=(const ScopedServingMetrics&) = delete;
 };
+
+std::shared_ptr<std::atomic<size_t>> injectThrowingMetricForTest(kmonitor::MutableMetric& metric,
+                                                                 std::optional<double> failure_value = std::nullopt);
 
 std::vector<GroupSetPtr> workLoopTestGroups(std::vector<GroupSetPtr> groups);
 
@@ -251,7 +258,8 @@ struct FullSWAEnvironmentOptions {
 
 class FullSWAEnvironment {
 public:
-    static std::unique_ptr<FullSWAEnvironment> create(const FullSWAEnvironmentOptions& options = {});
+    static std::unique_ptr<FullSWAEnvironment>
+    create(const FullSWAEnvironmentOptions& options = {}, std::shared_ptr<kmonitor::MetricsReporter> metrics = nullptr);
 
     void insertRequestPath();
     void releaseRequestRefs();

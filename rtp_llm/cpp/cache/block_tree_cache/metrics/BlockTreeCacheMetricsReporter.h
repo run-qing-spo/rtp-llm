@@ -93,9 +93,9 @@ public:
     void
     reportInvariantViolation(size_t group_set_id, const char* type, const char* reason, bool stable) const noexcept;
 
-    int64_t reportTransferStarted(TransferOperation operation, Tier source_tier, Tier target_tier);
+    int64_t reportTransferStarted(TransferOperation operation, Tier source_tier, Tier target_tier) noexcept;
     // Report once after all batches/ranks of a logical copy have completed.
-    void maybeReportCopyError(Tier source_tier, Tier target_tier, const TransferResult& result) const;
+    void maybeReportCopyError(Tier source_tier, Tier target_tier, const TransferResult& result) const noexcept;
     void reportTransferFinished(TransferOperation               operation,
                                 Tier                            source_tier,
                                 Tier                            target_tier,
@@ -103,7 +103,7 @@ public:
                                 int64_t                         begin_time_us,
                                 bool                            success,
                                 DescriptorView                  successful_descriptors,
-                                const std::vector<GroupSetPtr>& group_sets);
+                                const std::vector<GroupSetPtr>& group_sets) noexcept;
     void reportQueueBacklog(const BlockTreeQueueSizes& queue_sizes, const char* pool_type) const;
 
 private:
