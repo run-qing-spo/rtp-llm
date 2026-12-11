@@ -11,7 +11,6 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/BlockTreeEvictor.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
-#include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 
 namespace rtp_llm {
@@ -511,12 +510,7 @@ void BlockTreeCacheMetricsReporter::maybeReportCopyError(Tier                  s
                                    target_tier == Tier::DISK   ? "TO_DISK" :
                                                                  "FROM_DISK";
         metrics_reporter_->report<RtpLLMCacheTransferMetrics, RtpLLMCacheCopyErrorMetricsCollector>(nullptr, &collector);
-    } catch (...) {
-        RTP_LLM_INTERVAL_LOG_WARNING(5,
-                                     "failed to report cache transfer metrics, stage=copy_error, source=%s, target=%s",
-                                     tierName(source_tier),
-                                     tierName(target_tier));
-    }
+    } catch (...) {}
 }
 
 int64_t BlockTreeCacheMetricsReporter::reportTransferStarted(TransferOperation      operation,
@@ -542,12 +536,7 @@ int64_t BlockTreeCacheMetricsReporter::reportTransferStarted(TransferOperation  
         collector.in_flight          = in_flight;
         collector.transfer_completed = false;
         metrics_reporter_->report<RtpLLMCacheTransferMetrics, RtpLLMCacheTransferMetricsCollector>(nullptr, &collector);
-    } catch (...) {
-        RTP_LLM_INTERVAL_LOG_WARNING(5,
-                                     "failed to report cache transfer metrics, stage=start, source=%s, target=%s",
-                                     tierName(source_tier),
-                                     tierName(target_tier));
-    }
+    } catch (...) {}
     return begin_time_us;
 }
 
@@ -590,12 +579,7 @@ void BlockTreeCacheMetricsReporter::reportTransferFinished(TransferOperation    
             collector.transfer_bytes.push_back(std::move(entry));
         }
         metrics_reporter_->report<RtpLLMCacheTransferMetrics, RtpLLMCacheTransferMetricsCollector>(nullptr, &collector);
-    } catch (...) {
-        RTP_LLM_INTERVAL_LOG_WARNING(5,
-                                     "failed to report cache transfer metrics, stage=finish, source=%s, target=%s",
-                                     tierName(source_tier),
-                                     tierName(target_tier));
-    }
+    } catch (...) {}
 }
 
 void BlockTreeCacheMetricsReporter::accumulateTransferBytes(const TransferDescriptor& desc,

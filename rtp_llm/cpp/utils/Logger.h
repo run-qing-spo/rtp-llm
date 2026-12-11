@@ -16,8 +16,6 @@
 
 #pragma once
 
-#include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <cstdlib>
@@ -189,11 +187,9 @@ private:
 #define RTP_LLM_INTERVAL_LOG(logInterval, level, format, args...)                                                      \
     do {                                                                                                               \
         static int64_t logTimestamp;                                                                                   \
-        const int64_t  now        = autil::TimeUtility::currentTimeInSeconds();                                         \
-        bool           should_log = false;                                                                             \
-        RTP_LLM_LOG_GUARD(should_log = now - logTimestamp > (logInterval);)                                             \
-        if (should_log) {                                                                                              \
-            RTP_LLM_LOG(alog::LOG_LEVEL_##level, format, ##args);                                                       \
+        int64_t        now = autil::TimeUtility::currentTimeInSeconds();                                               \
+        if (now - logTimestamp > logInterval) {                                                                        \
+            RTP_LLM_LOG(alog::LOG_LEVEL_##level, format, ##args);                                                      \
             logTimestamp = now;                                                                                        \
         }                                                                                                              \
     } while (0)
@@ -219,21 +215,6 @@ private:
 #define RTP_LLM_LOG_WARNING(...) RTP_LLM_LOG(alog::LOG_LEVEL_WARN, __VA_ARGS__)
 #define RTP_LLM_LOG_ERROR(...) RTP_LLM_LOG(alog::LOG_LEVEL_ERROR, __VA_ARGS__)
 #define RTP_LLM_LOG_EXCEPTION(...) RTP_LLM_LOG_EXCEPTION_TO(getEngineLogger, __VA_ARGS__)
-
-#define RTP_LLM_INTERVAL_LOG_WARNING(seconds, ...)                                                                     \
-    do {                                                                                                               \
-        try {                                                                                                          \
-            static std::atomic<int64_t> next_log_us{0};                                                                 \
-            const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();                                  \
-            const auto now     = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();               \
-            auto next = next_log_us.load(std::memory_order_relaxed);                                                    \
-            if (now >= next                                                                                            \
-                && next_log_us.compare_exchange_strong(                                                                \
-                    next, now + int64_t(seconds) * 1000000, std::memory_order_relaxed)) {                               \
-                RTP_LLM_LOG_WARNING(__VA_ARGS__);                                                                      \
-            }                                                                                                          \
-        } catch (...) {}                                                                                               \
-    } while (false)
 
 #define RTP_LLM_ACCESS_LOG(level, ...)                                                                                 \
     do {                                                                                                               \
